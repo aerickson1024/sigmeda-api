@@ -2,14 +2,15 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from pymysql import MySQLError
 
 from app.analysis import analyze
-from app.db import DatabaseNotConfigured, close_pool
+from app.db import DatabaseNotConfigured, close_pool, fetch_average_volumes
 from app.db import _settings as _db_settings
 from app.evaluation import evaluate
 from app.option_job import claim, run_option_job
 from app.option_volume import claim as claim_volume
-from app.option_volume import run_option_volume, snapshot
+from app.option_volume import run_option_volume
 from app.schemas import AnalyzeRequest, EvaluateRequest, MarketDataRequest, OptionJobRequest
 from app.tastytrade import (
     TastytradeError,
@@ -91,8 +92,13 @@ async def option_volume_job(req: MarketDataRequest, background: BackgroundTasks)
 
 
 @app.get("/option-volume")
-def option_volume_status() -> dict:
-    return snapshot()
+async def option_volume_averages() -> list[dict]:
+    try:
+        return await fetch_average_volumes()
+    except DatabaseNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except MySQLError as exc:
+        raise HTTPException(status_code=503, detail=f"database unavailable: {exc}") from exc
 
 
 @app.post("/evaluate")

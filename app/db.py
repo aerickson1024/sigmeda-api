@@ -17,6 +17,13 @@ VALUES (%s, %s, %s, %s)
 ON DUPLICATE KEY UPDATE symbol = symbol
 """
 
+SELECT_AVERAGE_VOLUMES = """
+SELECT symbol, AVG(call_volume) AS average_call_volume, AVG(put_volume) AS average_put_volume
+FROM option_volume_daily
+GROUP BY symbol
+ORDER BY symbol
+"""
+
 
 class DatabaseNotConfigured(Exception):
     """Database settings are missing from the environment."""
@@ -49,6 +56,21 @@ async def save_option_volume(symbol: str, trade_date: date, call_volume: int, pu
     pool = await _get_pool()
     async with pool.acquire() as conn, conn.cursor() as cur:
         await cur.execute(INSERT_OPTION_VOLUME, (symbol, trade_date, call_volume, put_volume))
+
+
+async def fetch_average_volumes() -> list[dict]:
+    pool = await _get_pool()
+    async with pool.acquire() as conn, conn.cursor(aiomysql.DictCursor) as cur:
+        await cur.execute(SELECT_AVERAGE_VOLUMES)
+        rows = await cur.fetchall()
+    return [
+        {
+            "symbol": row["symbol"],
+            "average_call_volume": round(float(row["average_call_volume"]), 2),
+            "average_put_volume": round(float(row["average_put_volume"]), 2),
+        }
+        for row in rows
+    ]
 
 
 async def close_pool() -> None:

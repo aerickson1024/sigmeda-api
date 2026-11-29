@@ -13,7 +13,7 @@ Simulated results are not market predictions.
 | POST   | `/market-data` | Volume and IV rank for a list of symbols (up to 10,000). Needs credentials, see below. |
 | POST   | `/streamer-symbols` | Starts a background job that writes put streamer symbols to `option-put-streamer-symbols.txt`. Needs credentials, see below. |
 | POST   | `/option-volume` | Starts a background job that sums call and put volume per symbol across 20 to 50 DTE expirations. Needs credentials, see below. |
-| GET    | `/option-volume` | Returns the state of the latest option volume job. |
+| GET    | `/option-volume` | Returns average daily call and put volume per symbol from the database. |
 
 ## Tastytrade stock data
 
@@ -145,7 +145,7 @@ curl.exe http://127.0.0.1:8000/health
 ```
 
 - Responds 202 with `{"status": "started", "symbols": 2}`. Returns 409 while a job is running and 503 when credentials are missing.
-- `GET /option-volume` returns the latest job: `status` (`idle`, `running`, `done` or `failed`), counts and `errors`. It does not return volumes. Only the latest job's status is kept, and it is lost on restart.
+- `GET /option-volume` returns one entry per symbol in `option_volume_daily`: `[{"symbol": "SPY", "average_call_volume": 12345.67, "average_put_volume": 9876.54}]`. Averages are the sum of each side divided by that symbol's row count, rounded to 2 decimals. Returns 503 if database settings are missing or the database is unavailable.
 - Each symbol's row is written to MySQL as soon as that symbol finishes, so the results are not held in memory. See Database below.
 - Console lines show progress as `X of total`. Skipped and failed symbols are appended to `option-volume-issues.log` in the project root (git-ignored), one line each with a timestamp, status, symbol, progress and reason.
 - A symbol with no chain (404) is skipped. A failed request for a symbol marks that symbol failed with no partial totals.
@@ -288,3 +288,4 @@ README.md         This file
 - Added `POST /market-data`: price, open, volume, IV rank and liquidity rank per symbol, batched at 100 symbols with up to 4 concurrent batches, cached per symbol for 60 seconds, limited to 10,000 symbols. Added retry with exponential backoff for Tastytrade 429 and 5xx responses, also applied to `/symbols`.
 - Added `POST /streamer-symbols`: background job that collects put streamer symbols from nested option chains (20 to 50 DTE) into `option-put-streamer-symbols.txt`, with completion printed to the console.
 - Added `POST /option-volume` and `GET /option-volume`: background job that sums call and put volume per symbol across expirations with 20 to 50 DTE.
+- Changed `GET /option-volume` to return per-symbol average daily call and put volume from `option_volume_daily`. Removed the in-memory job status.

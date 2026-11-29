@@ -1,7 +1,6 @@
 """Background job: sum call and put volume per symbol across 20 to 50 DTE expirations, saved to MySQL once per symbol per day."""
 
 import asyncio
-import copy
 import time
 import traceback
 from datetime import date, datetime, timezone
@@ -66,10 +65,6 @@ def claim(total: int) -> bool:
 def release() -> None:
     global _running
     _running = False
-
-
-def snapshot() -> dict:
-    return copy.deepcopy(_state)
 
 
 def _option_symbols(body: dict) -> tuple[set[str], set[str]]:
