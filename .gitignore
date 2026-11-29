@@ -3,3 +3,7 @@
 __pycache__/
 *.pyc
 .env
+option-put-streamer-symbols.txt
+option-put-streamer-symbols.txt.tmp
+option-volume.json
+option-volume.json.tmp

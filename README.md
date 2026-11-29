@@ -1,6 +1,6 @@
-# tasty-lite-api
+# sigmeda-api
 
-A small FastAPI service that evaluates put credit verticals with a GPU-accelerated Monte Carlo simulation (`/evaluate`), derives return metrics from the results (`/analyze`), and returns real quotes and IV rank from Tastytrade (`/stocks`).
+A small FastAPI service that evaluates put credit verticals with a GPU-accelerated Monte Carlo simulation (`/evaluate`), derives return metrics from the results (`/analyze`), and lists the stock and ETF symbols available from Tastytrade (`/symbols`).
 
 Simulated results are not market predictions.
 
@@ -9,30 +9,53 @@ Simulated results are not market predictions.
 | Method | Path       | Purpose                                                              |
 |--------|------------|----------------------------------------------------------------------|
 | GET    | `/health`  | Liveness check. Returns `{"status": "ok"}`.                          |
-| GET    | `/stocks`  | Real Tastytrade data for the configured symbols: `symbol`, `last`, `volume`, `iv_rank`. Needs credentials, see below. |
+| GET    | `/symbols` | Active, liquid stock and ETF symbols from Tastytrade. Needs credentials, see below. |
+| POST   | `/market-data` | Volume and IV rank for a list of symbols (up to 10,000). Needs credentials, see below. |
+| POST   | `/streamer-symbols` | Starts a background job that writes put streamer symbols to `option-put-streamer-symbols.txt`. Needs credentials, see below. |
+| POST   | `/option-volume` | Starts a background job that sums call and put volume per symbol across 20 to 50 DTE expirations. Needs credentials, see below. |
+| GET    | `/option-volume` | Returns the state of the latest option volume job. |
 
 ## Tastytrade stock data
 
-`GET /stocks` calls the Tastytrade REST API (production, `https://api.tastyworks.com`) for each symbol in `TASTY_SYMBOLS`. It returns one item per symbol:
+`GET /symbols` pages through `GET /instruments/equities/active` on the Tastytrade REST API (production, `https://api.tastyworks.com`) and returns every active symbol with `is-illiquid` set to `false`. `short_description` is Tastytrade's `short-description`. Stocks and ETFs only; indices, futures and crypto are not included.
 
 ```json
-{"items": [{"symbol": "SPY", "last": 512.34, "volume": 1234567.0, "iv_rank": 0.4567}]}
+{"items": [{"symbol": "SPY", "short_description": "SPDR S&P 500 ETF TRUST"}, {"symbol": "AAPL", "short_description": "APPLE INC"}]}
 ```
 
-- `last` and `volume` come from `GET /market-data/by-type`.
-- `iv_rank` is `implied-volatility-index-rank` from `GET /market-metrics`, as a fraction (0.4567 means 45.67%). Missing values are `null`.
+- The symbol list is cached in memory for 1 hour (`SYMBOLS_TTL_S` in `app/tastytrade.py`). The first call after startup or expiry is slower because it pages through the full list.
 - Access tokens last 15 minutes. They are refreshed from the refresh token and cached in memory.
 - Responses: 503 if credentials are not set, 502 if Tastytrade fails or cannot be reached.
+- Requests to `/instruments/equities/active` are retried on HTTP 429 and 5xx, and on network errors, with exponential backoff and jitter (up to 4 attempts, `Retry-After` honored up to 8 s).
+
+## Market data
+
+`POST /market-data` takes a list of symbols and returns `price`, `open`, `volume`, `implied_volatility_index`, `iv_rank` and `liquidity_rank` for each one. Symbols are uppercased and de-duplicated. The list may hold up to 10,000 symbols; larger requests return 422. An empty list also returns 422.
+
+```json
+{"symbols": ["SPY", "AAPL"]}
+```
+
+```json
+{"items": [{"symbol": "SPY", "price": 210.511, "open": 208.693, "volume": 35348839.0, "implied_volatility_index": 0.3125, "iv_rank": 0.4567, "liquidity_rank": 1.0}, {"symbol": "AAPL", "price": null, "open": null, "volume": null, "implied_volatility_index": null, "iv_rank": null, "liquidity_rank": null}]}
+```
+
+- `price`, `open` and `volume` come from `GET /market-data/by-type` (`last`, `open` and `volume`). They need a funded Tastytrade account. `price` is the last traded price and `open` is the current session's opening price, so `price` above `open` means the symbol is up from the open. `null` means no value was returned for the symbol.
+- `implied_volatility_index` comes from `GET /market-metrics` (`implied-volatility-index`). It is a fraction, so `0.3125` means 31.25%.
+- `iv_rank` comes from `GET /market-metrics` (`implied-volatility-index-rank`). It is a fraction, so `0.4567` means 45.67%.
+- `liquidity_rank` comes from `GET /market-metrics` (`liquidity-rank`). It is the underlying's average liquidity value divided by SPY's, so SPY is 1.0. It is not capped at 1. `null` means Tastytrade returned no value.
+- Tastytrade limits `/market-data/by-type` to 100 symbols per call. The service splits the request into batches of 100, runs up to 4 batches at a time, and returns once every batch has finished. A batch failure fails the whole request with 502.
+- Results are cached in memory per symbol for 60 seconds (`MARKET_DATA_TTL_S` in `app/tastytrade.py`). Cached symbols are not fetched again.
+- Responses: 422 for an invalid list, 503 if credentials are not set, 502 if Tastytrade fails or cannot be reached.
 
 Create `.env` in this project root (it is git-ignored). Never commit it.
 
 ```
 TASTY_CLIENT_SECRET=your-oauth-client-secret
 TASTY_REFRESH_TOKEN=your-refresh-token
-TASTY_SYMBOLS=SPY,QQQ,AAPL,TSLA,NVDA
 ```
 
-`TASTY_SYMBOLS` is optional and defaults to the list shown. Get the client secret and refresh token from your Tastytrade developer application. The sandbox (`api.cert.tastyworks.com`) does not serve market data, so production credentials are required.
+Get the client secret and refresh token from your Tastytrade developer application. The sandbox (`api.cert.tastyworks.com`) does not serve market data, so production credentials are required.
 
 ## Requirements
 
@@ -101,6 +124,32 @@ Health check:
 ```powershell
 curl.exe http://127.0.0.1:8000/health
 ```
+
+## Option put streamer symbols
+
+`POST /streamer-symbols` starts a background job that reads `GET /option-chains/{symbol}/nested` for each symbol in the request body (same shape as `/market-data`). It keeps expirations with 20 to 50 days to expiration (exclusive) and collects each strike's `put-streamer-symbol`. Results are deduplicated, sorted and written to `option-put-streamer-symbols.txt` in the project root, one per line. The file is git-ignored.
+
+```json
+{"symbols": ["SPY", "AAPL"]}
+```
+
+- Responds 202 with `{"status": "started", "symbols": 2}` right away. Progress and the result are printed to the server console.
+- Up to 4 symbols are fetched at a time. A 404 means no chain and the symbol is skipped. Other failures are logged and the job continues.
+
+## Option volume
+
+`POST /option-volume` starts a background job for the symbols in the request body (same shape as `/market-data`). For each symbol it reads `GET /option-chains/{symbol}/nested`, keeps expirations with 20 to 50 days to expiration (exclusive), and collects every strike's `call` and `put` OCC symbols. It then reads `volume` from `/market-data/by-type` in batches of 100 and sums call and put volume separately, one total per side per symbol.
+
+```json
+{"symbols": ["SPY", "AAPL"]}
+```
+
+- Responds 202 with `{"status": "started", "symbols": 2}`. Returns 409 while a job is running and 503 when credentials are missing.
+- `GET /option-volume` returns the latest job: `status` (`idle`, `running`, `done` or `failed`), counts, `items` (`symbol`, `call_volume`, `put_volume`) and `errors`. Only the latest job is kept, and it is lost on restart.
+- When the job finishes, the same JSON is written to `option-volume.json` in the project root and overwritten on each run. The file is git-ignored. It is left unchanged when no symbol succeeded.
+- A symbol with no chain (404) is skipped. A failed request for a symbol marks that symbol failed with no partial totals.
+- If no symbol succeeds, the existing file is left unchanged. Otherwise the file is replaced atomically.
+- Responses: 422 for an invalid list, 409 if a job is already running, 503 if credentials are not set.
 
 ## Evaluating a put credit vertical
 
@@ -175,10 +224,12 @@ Assumptions: capital is width minus credit, the year is 365 days, there are no f
 
 ```
 app/
-  main.py         FastAPI app and route definitions (/health, /stocks, /evaluate, /analyze)
-  schemas.py      Request models and validation for /evaluate and /analyze
+  main.py         FastAPI app and route definitions (/health, /symbols, /market-data, /evaluate, /analyze)
+  schemas.py      Request models and validation for /market-data, /evaluate and /analyze
   evaluation.py   Put credit vertical engine for /evaluate (CPU and CUDA kernels)
   analysis.py     Return, APR and CAGR metrics for /analyze
+  option_job.py   Background job for /streamer-symbols that writes put streamer symbols to a file
+  option_volume.py Background job for /option-volume that sums call and put volume per symbol
 requirements.txt  Python dependencies
 .gitignore        Ignores virtual environments, caches and .env files
 README.md         This file
@@ -201,4 +252,8 @@ README.md         This file
 - Added the optional `paths` query parameter. Default `PATHS` is now 200,000,000 (about 1.8 s warm). The Ryzen 7900 estimate scales with the requested paths. The CPU fallback uses the same default and is not tuned.
 - Added `POST /evaluate`: expected value and odds for caller-supplied put credit verticals, with optional stop loss (multiple of credit), dividend yield, and per-leg IV. Engine in `app/evaluation.py` with CPU and CUDA kernels. Validated against the Black-Scholes closed form (max |z| 0.58 at 2e6 paths) and GPU vs CPU with and without a stop (max |z| 1.34).
 - Added `POST /analyze`: return on capital, APR, CAGR, breakeven, risk/reward, EV per day and per-contract dollars for one spread from `/evaluate`. Pure arithmetic, no simulation.
+- `/symbols` now returns every active stock and ETF symbol from Tastytrade, cached for 1 hour. Removed the symbol list, `TASTY_SYMBOLS`, and the quote and IV rank fields.
 - Removed `GET /compute` and `app/simulation.py`. `PATHS`, `MIN_PATHS`, `MAX_PATHS` now live in `app/schemas.py`; GPU detection lives in `app/evaluation.py`.
+- Added `POST /market-data`: price, open, volume, IV rank and liquidity rank per symbol, batched at 100 symbols with up to 4 concurrent batches, cached per symbol for 60 seconds, limited to 10,000 symbols. Added retry with exponential backoff for Tastytrade 429 and 5xx responses, also applied to `/symbols`.
+- Added `POST /streamer-symbols`: background job that collects put streamer symbols from nested option chains (20 to 50 DTE) into `option-put-streamer-symbols.txt`, with completion printed to the console.
+- Added `POST /option-volume` and `GET /option-volume`: background job that sums call and put volume per symbol across expirations with 20 to 50 DTE, served from memory and written to `option-volume.json` on completion.

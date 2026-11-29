@@ -1,8 +1,10 @@
-"""Tastytrade market data client: OAuth token refresh, quotes and IV rank."""
+"""Tastytrade client: OAuth token refresh, the active equity symbol list, and market data."""
 
 import asyncio
 import os
+import random
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import httpx
@@ -11,11 +13,18 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 BASE_URL = "https://api.tastyworks.com"
-USER_AGENT = "tasty-lite-api/1.0"
-DEFAULT_SYMBOLS = "SPY,QQQ,AAPL,TSLA,NVDA"
+USER_AGENT = "sigmeda-api/1.0"
 DEFAULT_TOKEN_LIFETIME_S = 900
 TOKEN_REFRESH_MARGIN_S = 60
 TIMEOUT_S = 10.0
+SYMBOLS_TTL_S = 3600
+PAGE_SIZE = 200
+MAX_ATTEMPTS = 4
+BACKOFF_BASE_S = 0.5
+BACKOFF_CAP_S = 8.0
+MARKET_DATA_BATCH_SIZE = 100
+MARKET_DATA_CONCURRENCY = 4
+MARKET_DATA_TTL_S = 60
 
 
 class TastytradeError(Exception):
@@ -57,14 +66,99 @@ class _TokenCache:
 _tokens = _TokenCache()
 
 
-def _settings() -> tuple[str, str, list[str]]:
+class _SymbolCache:
+    def __init__(self) -> None:
+        self._items: list[dict] = []
+        self._expires_at = 0.0
+        self._lock = asyncio.Lock()
+
+    async def get(self, fetch: Callable[[], Awaitable[list[dict]]]) -> list[dict]:
+        async with self._lock:
+            if time.monotonic() >= self._expires_at:
+                self._items = await fetch()
+                self._expires_at = time.monotonic() + SYMBOLS_TTL_S
+            return self._items
+
+
+_symbols = _SymbolCache()
+
+
+def _settings() -> tuple[str, str]:
     secret = os.environ.get("TASTY_CLIENT_SECRET", "")
     refresh = os.environ.get("TASTY_REFRESH_TOKEN", "")
     if not secret or not refresh:
         raise TastytradeNotConfigured("set TASTY_CLIENT_SECRET and TASTY_REFRESH_TOKEN")
-    raw = os.environ.get("TASTY_SYMBOLS", DEFAULT_SYMBOLS)
-    symbols = [s.strip().upper() for s in raw.split(",") if s.strip()]
-    return secret, refresh, symbols
+    return secret, refresh
+
+
+def _backoff_delay(attempt: int, retry_after: str | None) -> float:
+    if retry_after and retry_after.isdigit():
+        return min(float(retry_after), BACKOFF_CAP_S)
+    return random.uniform(0, min(BACKOFF_CAP_S, BACKOFF_BASE_S * 2 ** (attempt - 1)))
+
+
+async def _get_with_retry(
+    http: httpx.AsyncClient, url: str, params: dict, headers: dict[str, str]
+) -> httpx.Response:
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            resp = await http.get(url, params=params, headers=headers)
+        except httpx.TransportError as exc:
+            if attempt == MAX_ATTEMPTS:
+                raise TastytradeError(f"network error: {exc}") from exc
+            await asyncio.sleep(_backoff_delay(attempt, None))
+            continue
+        if (resp.status_code != 429 and resp.status_code < 500) or attempt == MAX_ATTEMPTS:
+            return resp
+        await asyncio.sleep(_backoff_delay(attempt, resp.headers.get("Retry-After")))
+    raise TastytradeError("retries exhausted")
+
+
+async def _fetch_active_equities(http: httpx.AsyncClient, headers: dict[str, str]) -> list[dict]:
+    symbols: list[dict] = []
+    page = 0
+    while True:
+        resp = await _get_with_retry(
+            http,
+            f"{BASE_URL}/instruments/equities/active",
+            {"page-offset": page, "per-page": PAGE_SIZE},
+            headers,
+        )
+        if resp.status_code != 200:
+            raise TastytradeError(f"instruments request failed with HTTP {resp.status_code}")
+        body = resp.json()
+        items = body["data"]["items"]
+        symbols.extend(
+            {
+                "symbol": item["symbol"],
+                "short_description": item.get("short-description"),
+            }
+            for item in items
+            if item.get("is-illiquid") is False
+        )
+        total_pages = (body.get("pagination") or {}).get("total-pages")
+        last_page = len(items) < PAGE_SIZE if total_pages is None else page + 1 >= total_pages
+        if not items or last_page:
+            return symbols
+        page += 1
+
+
+async def _fetch_all_symbols(secret: str, refresh: str) -> list[dict]:
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT_S) as http:
+            token = await _tokens.get(http, secret, refresh)
+            headers = {"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}
+            return await _fetch_active_equities(http, headers)
+    except httpx.HTTPError as exc:
+        raise TastytradeError(f"network error: {exc}") from exc
+
+
+async def fetch_symbols() -> list[dict]:
+    secret, refresh = _settings()
+    return await _symbols.get(lambda: _fetch_all_symbols(secret, refresh))
+
+
+_market_cache: dict[str, tuple[float, dict]] = {}
 
 
 def _num(value: object) -> float | None:
@@ -74,41 +168,72 @@ def _num(value: object) -> float | None:
         return None
 
 
-def merge_stocks(symbols: list[str], quotes: list[dict], metrics: list[dict]) -> list[dict]:
-    quote_by_symbol = {q["symbol"]: q for q in quotes}
-    metric_by_symbol = {m["symbol"]: m for m in metrics}
-    rows = []
-    for symbol in symbols:
-        quote = quote_by_symbol.get(symbol, {})
-        metric = metric_by_symbol.get(symbol, {})
-        rows.append(
-            {
-                "symbol": symbol,
-                "last": _num(quote.get("last")),
-                "volume": _num(quote.get("volume")),
-                "iv_rank": _num(metric.get("implied-volatility-index-rank")),
-            }
-        )
-    return rows
-
-
 def _items(resp: httpx.Response, name: str) -> list[dict]:
     if resp.status_code != 200:
         raise TastytradeError(f"{name} request failed with HTTP {resp.status_code}")
     return resp.json()["data"]["items"]
 
 
-async def fetch_stocks() -> list[dict]:
-    secret, refresh, symbols = _settings()
+async def _fetch_market_batch(
+    http: httpx.AsyncClient, headers: dict[str, str], symbols: list[str]
+) -> list[dict]:
     joined = ",".join(symbols)
-    try:
-        async with httpx.AsyncClient(timeout=TIMEOUT_S) as http:
-            token = await _tokens.get(http, secret, refresh)
-            headers = {"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}
-            quotes, metrics = await asyncio.gather(
-                http.get(f"{BASE_URL}/market-data/by-type", params={"equity": joined}, headers=headers),
-                http.get(f"{BASE_URL}/market-metrics", params={"symbols": joined}, headers=headers),
-            )
-    except httpx.HTTPError as exc:
-        raise TastytradeError(f"network error: {exc}") from exc
-    return merge_stocks(symbols, _items(quotes, "market-data"), _items(metrics, "market-metrics"))
+    quotes_resp, metrics_resp = await asyncio.gather(
+        _get_with_retry(http, f"{BASE_URL}/market-data/by-type", {"equity": joined}, headers),
+        _get_with_retry(http, f"{BASE_URL}/market-metrics", {"symbols": joined}, headers),
+    )
+    quotes = {q["symbol"]: q for q in _items(quotes_resp, "market-data")}
+    metrics = {m["symbol"]: m for m in _items(metrics_resp, "market-metrics")}
+    rows = []
+    for symbol in symbols:
+        quote = quotes.get(symbol, {})
+        metric = metrics.get(symbol, {})
+        rows.append(
+            {
+                "symbol": symbol,
+                "price": _num(quote.get("last")),
+                "open": _num(quote.get("open")),
+                "volume": _num(quote.get("volume")),
+                "implied_volatility_index": _num(metric.get("implied-volatility-index")),
+                "iv_rank": _num(metric.get("implied-volatility-index-rank")),
+                "liquidity_rank": _num(metric.get("liquidity-rank")),
+            }
+        )
+    return rows
+
+
+async def fetch_market_data(symbols: list[str]) -> list[dict]:
+    secret, refresh = _settings()
+    now = time.monotonic()
+    results: dict[str, dict] = {}
+    missing: list[str] = []
+    for symbol in symbols:
+        entry = _market_cache.get(symbol)
+        if entry and now < entry[0]:
+            results[symbol] = entry[1]
+        else:
+            missing.append(symbol)
+
+    batches = [
+        missing[i : i + MARKET_DATA_BATCH_SIZE]
+        for i in range(0, len(missing), MARKET_DATA_BATCH_SIZE)
+    ]
+    if batches:
+        try:
+            async with httpx.AsyncClient(timeout=TIMEOUT_S) as http:
+                token = await _tokens.get(http, secret, refresh)
+                headers = {"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}
+                gate = asyncio.Semaphore(MARKET_DATA_CONCURRENCY)
+
+                async def run(batch: list[str]) -> None:
+                    async with gate:
+                        rows = await _fetch_market_batch(http, headers, batch)
+                    expires_at = time.monotonic() + MARKET_DATA_TTL_S
+                    for row in rows:
+                        _market_cache[row["symbol"]] = (expires_at, row)
+                        results[row["symbol"]] = row
+
+                await asyncio.gather(*(run(batch) for batch in batches))
+        except httpx.HTTPError as exc:
+            raise TastytradeError(f"network error: {exc}") from exc
+    return [results[symbol] for symbol in symbols]

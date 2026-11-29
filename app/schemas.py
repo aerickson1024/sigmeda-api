@@ -1,10 +1,11 @@
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 PATHS = 200_000_000
 MIN_PATHS = 1_000
 MAX_PATHS = 2_000_000_000
+MAX_SYMBOLS = 10_000
 
 
 class StrikeQuote(BaseModel):
@@ -56,3 +57,19 @@ class AnalyzeRequest(BaseModel):
         if self.credit >= self.short_strike - self.long_strike:
             raise ValueError("credit must be below the width")
         return self
+
+
+class MarketDataRequest(BaseModel):
+    symbols: list[str] = Field(min_length=1, max_length=MAX_SYMBOLS)
+
+    @field_validator("symbols", mode="before")
+    @classmethod
+    def normalize_symbols(cls, value):
+        if not isinstance(value, list):
+            return value
+        cleaned = (str(s).strip().upper() for s in value)
+        return list(dict.fromkeys(s for s in cleaned if s))
+
+
+class OptionJobRequest(MarketDataRequest):
+    pass
