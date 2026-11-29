@@ -2,6 +2,7 @@ fastapi
 uvicorn[standard]
 httpx
 python-dotenv
+aiomysql
 numpy
 numba
 cupy-cuda12x[ctk]

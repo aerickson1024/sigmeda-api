@@ -26,7 +26,7 @@ Simulated results are not market predictions.
 - The symbol list is cached in memory for 1 hour (`SYMBOLS_TTL_S` in `app/tastytrade.py`). The first call after startup or expiry is slower because it pages through the full list.
 - Access tokens last 15 minutes. They are refreshed from the refresh token and cached in memory.
 - Responses: 503 if credentials are not set, 502 if Tastytrade fails or cannot be reached.
-- Requests to `/instruments/equities/active` are retried on HTTP 429 and 5xx, and on network errors, with exponential backoff and jitter (up to 4 attempts, `Retry-After` honored up to 8 s).
+- Tastytrade requests are retried on HTTP 429 up to 5 times, waiting 1, 2, 3, 5 and 8 seconds. A 5xx or network error is retried with exponential backoff and jitter (up to 4 attempts, `Retry-After` honored up to 8 s).
 
 ## Market data
 
@@ -145,11 +145,42 @@ curl.exe http://127.0.0.1:8000/health
 ```
 
 - Responds 202 with `{"status": "started", "symbols": 2}`. Returns 409 while a job is running and 503 when credentials are missing.
-- `GET /option-volume` returns the latest job: `status` (`idle`, `running`, `done` or `failed`), counts, `items` (`symbol`, `call_volume`, `put_volume`) and `errors`. Only the latest job is kept, and it is lost on restart.
-- When the job finishes, the same JSON is written to `option-volume.json` in the project root and overwritten on each run. The file is git-ignored. It is left unchanged when no symbol succeeded.
+- `GET /option-volume` returns the latest job: `status` (`idle`, `running`, `done` or `failed`), counts and `errors`. It does not return volumes. Only the latest job's status is kept, and it is lost on restart.
+- Each symbol's row is written to MySQL as soon as that symbol finishes, so the results are not held in memory. See Database below.
+- Console lines show progress as `X of total`. Skipped and failed symbols are appended to `option-volume-issues.log` in the project root (git-ignored), one line each with a timestamp, status, symbol, progress and reason.
 - A symbol with no chain (404) is skipped. A failed request for a symbol marks that symbol failed with no partial totals.
-- If no symbol succeeds, the existing file is left unchanged. Otherwise the file is replaced atomically.
-- Responses: 422 for an invalid list, 409 if a job is already running, 503 if credentials are not set.
+- Responses: 422 for an invalid list, 409 if a job is already running, 503 if credentials or database settings are not set.
+
+## Database
+
+Option volume results are stored in MySQL table `option_volume_daily` in database `sigmeda`. Each symbol has at most one row per day, keyed by `(symbol, trade_date)`, so the number of rows for a symbol is the number of days recorded. The trade date is the server's local date. A second run on the same day keeps the first row and ignores the rest.
+
+Create the table once, as a MySQL admin:
+
+```sql
+USE sigmeda;
+
+CREATE TABLE option_volume_daily (
+  symbol       VARCHAR(32)     NOT NULL,
+  trade_date   DATE            NOT NULL,
+  call_volume  BIGINT UNSIGNED NOT NULL,
+  put_volume   BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (symbol, trade_date),
+  KEY idx_trade_date (trade_date)
+) ENGINE=InnoDB;
+
+GRANT SELECT, INSERT ON sigmeda.option_volume_daily TO 'wonton'@'localhost';
+```
+
+Add these to `.env` (git-ignored):
+
+```
+DB_HOST=localhost
+DB_PORT=3306
+DB_USER=wonton
+DB_PASSWORD=your-password
+DB_NAME=sigmeda
+```
 
 ## Evaluating a put credit vertical
 
@@ -256,4 +287,4 @@ README.md         This file
 - Removed `GET /compute` and `app/simulation.py`. `PATHS`, `MIN_PATHS`, `MAX_PATHS` now live in `app/schemas.py`; GPU detection lives in `app/evaluation.py`.
 - Added `POST /market-data`: price, open, volume, IV rank and liquidity rank per symbol, batched at 100 symbols with up to 4 concurrent batches, cached per symbol for 60 seconds, limited to 10,000 symbols. Added retry with exponential backoff for Tastytrade 429 and 5xx responses, also applied to `/symbols`.
 - Added `POST /streamer-symbols`: background job that collects put streamer symbols from nested option chains (20 to 50 DTE) into `option-put-streamer-symbols.txt`, with completion printed to the console.
-- Added `POST /option-volume` and `GET /option-volume`: background job that sums call and put volume per symbol across expirations with 20 to 50 DTE, served from memory and written to `option-volume.json` on completion.
+- Added `POST /option-volume` and `GET /option-volume`: background job that sums call and put volume per symbol across expirations with 20 to 50 DTE.

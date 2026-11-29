@@ -1,8 +1,11 @@
 import asyncio
+from contextlib import asynccontextmanager
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 
 from app.analysis import analyze
+from app.db import DatabaseNotConfigured, close_pool
+from app.db import _settings as _db_settings
 from app.evaluation import evaluate
 from app.option_job import claim, run_option_job
 from app.option_volume import claim as claim_volume
@@ -16,7 +19,14 @@ from app.tastytrade import (
     fetch_symbols,
 )
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    yield
+    await close_pool()
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 @app.get("/health")
@@ -71,7 +81,8 @@ async def streamer_symbols(req: OptionJobRequest, background: BackgroundTasks) -
 async def option_volume_job(req: MarketDataRequest, background: BackgroundTasks) -> dict:
     try:
         _settings()
-    except TastytradeNotConfigured as exc:
+        _db_settings()
+    except (TastytradeNotConfigured, DatabaseNotConfigured) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     if not claim_volume(len(req.symbols)):
         raise HTTPException(status_code=409, detail="an option volume job is already running")

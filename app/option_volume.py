@@ -1,17 +1,17 @@
-"""Background job: sum call and put volume per symbol across 20 to 50 DTE expirations, served over GET and saved to the project root."""
+"""Background job: sum call and put volume per symbol across 20 to 50 DTE expirations, saved to MySQL once per symbol per day."""
 
 import asyncio
 import copy
-import json
-import os
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
 import httpx
+from pymysql import MySQLError
 
+from app.db import save_option_volume
 from app.option_job import eligible_strikes
 from app.tastytrade import (
     BASE_URL,
@@ -26,10 +26,11 @@ from app.tastytrade import (
     _tokens,
 )
 
-OUTPUT_PATH = Path(__file__).resolve().parents[1] / "option-volume.json"
 OPTION_VOLUME_CONCURRENCY = 4
+ISSUES_PATH = Path(__file__).resolve().parents[1] / "option-volume-issues.log"
 
 _running = False
+_started = 0
 
 
 def _empty_state() -> dict:
@@ -41,7 +42,6 @@ def _empty_state() -> dict:
         "processed": 0,
         "skipped": 0,
         "failed": 0,
-        "items": [],
         "errors": [],
     }
 
@@ -54,10 +54,11 @@ def _now() -> str:
 
 
 def claim(total: int) -> bool:
-    global _running, _state
+    global _running, _state, _started
     if _running:
         return False
     _running = True
+    _started = 0
     _state = {**_empty_state(), "status": "running", "started_at": _now(), "total": total}
     return True
 
@@ -99,15 +100,36 @@ async def _fetch_volumes(
     return volumes
 
 
-def _record_failure(symbol: str, reason: str) -> None:
+def _log_issue(status: str, symbol: str, position: int, reason: str) -> None:
+    total = _state["total"]
+    print(f"[option-volume] {status.lower()} {symbol} | {position} of {total}: {reason}", flush=True)
+    line = f"{_now()} | {status} | {symbol} | {position} of {total} | {reason}\n"
+    try:
+        with ISSUES_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError as exc:
+        print(f"[option-volume] could not write {ISSUES_PATH.name}: {exc}", flush=True)
+
+
+def _record_failure(symbol: str, position: int, reason: str) -> None:
     _state["failed"] += 1
     _state["errors"].append({"symbol": symbol, "reason": reason})
+    _log_issue("FAILED", symbol, position, reason)
 
 
 async def _process(
-    http: httpx.AsyncClient, secret: str, refresh: str, symbol: str, gate: asyncio.Semaphore
+    http: httpx.AsyncClient,
+    secret: str,
+    refresh: str,
+    symbol: str,
+    trade_date: date,
+    gate: asyncio.Semaphore,
 ) -> None:
+    global _started
     async with gate:
+        _started += 1
+        position = _started
+        print(f"[option-volume] processing {symbol} | {position} of {_state['total']}", flush=True)
         try:
             token = await _tokens.get(http, secret, refresh)
             headers = {"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}
@@ -115,29 +137,22 @@ async def _process(
             resp = await _get_with_retry(http, url, {}, headers)
             if resp.status_code == 404:
                 _state["skipped"] += 1
+                _log_issue("SKIPPED", symbol, position, "no option chain")
                 return
             if resp.status_code != 200:
                 raise TastytradeError(f"HTTP {resp.status_code}")
             calls, puts = _option_symbols(resp.json())
             volumes = await _fetch_volumes(http, headers, sorted(calls | puts))
-            _state["items"].append(
-                {
-                    "symbol": symbol,
-                    "call_volume": sum(volumes.get(s, 0.0) for s in calls),
-                    "put_volume": sum(volumes.get(s, 0.0) for s in puts),
-                }
-            )
+            call_volume = int(sum(volumes.get(s, 0.0) for s in calls))
+            put_volume = int(sum(volumes.get(s, 0.0) for s in puts))
+            await save_option_volume(symbol, trade_date, call_volume, put_volume)
             _state["processed"] += 1
         except (TastytradeError, httpx.HTTPError) as exc:
-            _record_failure(symbol, str(exc))
+            _record_failure(symbol, position, str(exc))
         except (KeyError, TypeError, ValueError):
-            _record_failure(symbol, "unexpected response")
-
-
-def _write(state: dict) -> None:
-    tmp = OUTPUT_PATH.with_name(OUTPUT_PATH.name + ".tmp")
-    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, OUTPUT_PATH)
+            _record_failure(symbol, position, "unexpected response")
+        except MySQLError as exc:
+            _record_failure(symbol, position, f"database: {exc}")
 
 
 async def run_option_volume(symbols: list[str]) -> None:
@@ -145,23 +160,20 @@ async def run_option_volume(symbols: list[str]) -> None:
     print(f"[option-volume] started: {len(symbols)} symbols", flush=True)
     try:
         secret, refresh = _settings()
+        trade_date = date.today()
         gate = asyncio.Semaphore(OPTION_VOLUME_CONCURRENCY)
         async with httpx.AsyncClient(timeout=TIMEOUT_S) as http:
-            await asyncio.gather(*(_process(http, secret, refresh, s, gate) for s in symbols))
+            await asyncio.gather(
+                *(_process(http, secret, refresh, s, trade_date, gate) for s in symbols)
+            )
 
-        _state["items"].sort(key=lambda row: row["symbol"])
         _state["status"] = "done"
         _state["finished_at"] = _now()
-        if _state["processed"]:
-            _write(snapshot())
-            outcome = f"wrote results to {OUTPUT_PATH}"
-        else:
-            outcome = "no symbol succeeded, file left unchanged"
 
         elapsed = time.monotonic() - started
         print(
             f"[option-volume] finished in {elapsed:.1f}s: processed={_state['processed']} "
-            f"skipped={_state['skipped']} failed={_state['failed']}; {outcome}",
+            f"skipped={_state['skipped']} failed={_state['failed']}",
             flush=True,
         )
     except Exception as exc:

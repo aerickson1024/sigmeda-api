@@ -20,6 +20,7 @@ TIMEOUT_S = 10.0
 SYMBOLS_TTL_S = 3600
 PAGE_SIZE = 200
 MAX_ATTEMPTS = 4
+RATE_LIMIT_WAITS_S = (1, 2, 3, 5, 8)
 BACKOFF_BASE_S = 0.5
 BACKOFF_CAP_S = 8.0
 MARKET_DATA_BATCH_SIZE = 100
@@ -100,18 +101,29 @@ def _backoff_delay(attempt: int, retry_after: str | None) -> float:
 async def _get_with_retry(
     http: httpx.AsyncClient, url: str, params: dict, headers: dict[str, str]
 ) -> httpx.Response:
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    failures = 0
+    rate_limit_retries = 0
+    while True:
         try:
             resp = await http.get(url, params=params, headers=headers)
         except httpx.TransportError as exc:
-            if attempt == MAX_ATTEMPTS:
+            failures += 1
+            if failures == MAX_ATTEMPTS:
                 raise TastytradeError(f"network error: {exc}") from exc
-            await asyncio.sleep(_backoff_delay(attempt, None))
+            await asyncio.sleep(_backoff_delay(failures, None))
             continue
-        if (resp.status_code != 429 and resp.status_code < 500) or attempt == MAX_ATTEMPTS:
+        if resp.status_code == 429:
+            if rate_limit_retries == len(RATE_LIMIT_WAITS_S):
+                return resp
+            await asyncio.sleep(RATE_LIMIT_WAITS_S[rate_limit_retries])
+            rate_limit_retries += 1
+            continue
+        if resp.status_code < 500:
             return resp
-        await asyncio.sleep(_backoff_delay(attempt, resp.headers.get("Retry-After")))
-    raise TastytradeError("retries exhausted")
+        failures += 1
+        if failures == MAX_ATTEMPTS:
+            return resp
+        await asyncio.sleep(_backoff_delay(failures, resp.headers.get("Retry-After")))
 
 
 async def _fetch_active_equities(http: httpx.AsyncClient, headers: dict[str, str]) -> list[dict]:
