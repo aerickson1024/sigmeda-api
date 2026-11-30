@@ -24,11 +24,12 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 }
 
 nssm install $ServiceName $Python | Out-Null
-nssm set $ServiceName AppParameters "-m uvicorn app.main:app --host 127.0.0.1 --port $Port"
+nssm set $ServiceName AppParameters "-m uvicorn app.main:app --host 127.0.0.1 --port $Port --timeout-graceful-shutdown 10"
 nssm set $ServiceName AppDirectory $ProjectRoot
 nssm set $ServiceName Start SERVICE_AUTO_START
 nssm set $ServiceName AppExit Default Restart
 nssm set $ServiceName AppRestartDelay 5000
+nssm set $ServiceName AppStopMethodConsole 15000
 nssm set $ServiceName AppStdout (Join-Path $LogDir "service.log")
 nssm set $ServiceName AppStderr (Join-Path $LogDir "service.log")
 nssm set $ServiceName AppRotateFiles 1

@@ -1,17 +1,20 @@
 """Background job: sum call and put volume per symbol across 20 to 50 DTE expirations, saved to MySQL once per symbol per day."""
 
 import asyncio
+import os
 import time
 import traceback
 from datetime import date, datetime, timezone
+from datetime import time as day_time
 from pathlib import Path
 from urllib.parse import quote
 
 import httpx
 from pymysql import MySQLError
 
-from app.db import save_option_volume
+from app.db import fetch_recorded_symbols, fetch_symbol_rows, save_option_volume
 from app.option_job import eligible_strikes
+from app.schedule import next_run
 from app.tastytrade import (
     BASE_URL,
     MARKET_DATA_BATCH_SIZE,
@@ -26,6 +29,7 @@ from app.tastytrade import (
 )
 
 OPTION_VOLUME_CONCURRENCY = 4
+OPTION_VOLUME_RUN_AT = day_time(16, 0)
 ISSUES_PATH = Path(__file__).resolve().parents[1] / "option-volume-issues.log"
 
 _running = False
@@ -178,3 +182,47 @@ async def run_option_volume(symbols: list[str]) -> None:
         traceback.print_exc()
     finally:
         release()
+
+
+def enabled() -> bool:
+    return os.environ.get("OPTION_VOLUME_SYNC_ENABLED", "true").strip().lower() != "false"
+
+
+async def pending_symbols(symbols: list[str]) -> tuple[list[str], int]:
+    recorded = await fetch_recorded_symbols(date.today())
+    pending = [s for s in symbols if s not in recorded]
+    return pending, len(symbols) - len(pending)
+
+
+async def run_scheduled_option_volume() -> None:
+    try:
+        rows = await fetch_symbol_rows()
+        pending, recorded = await pending_symbols([row["symbol"] for row in rows])
+    except Exception as exc:
+        print(f"[option-volume] scheduled run skipped, database read failed: {exc!r}", flush=True)
+        return
+    if not rows:
+        print("[option-volume] scheduled run skipped, symbols table is empty", flush=True)
+        return
+    if not pending:
+        print(f"[option-volume] scheduled run skipped, all {recorded} symbols already recorded", flush=True)
+        return
+    if not claim(len(pending)):
+        print("[option-volume] scheduled run skipped, a run is already active", flush=True)
+        return
+    print(f"[option-volume] scheduled run: {len(pending)} pending, {recorded} already recorded", flush=True)
+    await run_option_volume(pending)
+
+
+async def run_option_volume_scheduler() -> None:
+    if not enabled():
+        print("[option-volume] scheduler disabled by OPTION_VOLUME_SYNC_ENABLED", flush=True)
+        return
+    while True:
+        target = next_run(datetime.now(), OPTION_VOLUME_RUN_AT)
+        print(f"[option-volume] next scheduled run at {target:%Y-%m-%d %H:%M}", flush=True)
+        await asyncio.sleep(max(0.0, (target - datetime.now()).total_seconds()))
+        try:
+            await run_scheduled_option_volume()
+        except Exception as exc:
+            print(f"[option-volume] scheduled run failed: {exc!r}", flush=True)

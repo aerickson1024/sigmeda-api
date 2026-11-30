@@ -114,7 +114,7 @@ Or use the helper script from the project root (Git Bash):
 bash run.sh
 ```
 
-The script serves on port 8001 by default. Extra arguments go to uvicorn, so `bash run.sh --port 9000` overrides the port. The script sets `SYMBOL_SYNC_ENABLED=false` unless it is already set, so the daily sync does not run in development.
+The script serves on port 8001 by default. Extra arguments go to uvicorn, so `bash run.sh --port 9000` overrides the port. The script sets `SYMBOL_SYNC_ENABLED=false` and `OPTION_VOLUME_SYNC_ENABLED=false` unless they are already set, so the scheduled jobs do not run in development.
 
 The dev server listens on `http://127.0.0.1:8001`, with interactive API docs at `http://127.0.0.1:8001/docs`. The Windows service uses port 8000, see Windows service below.
 
@@ -145,11 +145,13 @@ curl.exe http://127.0.0.1:8000/health
 {"symbols": ["SPY", "AAPL"]}
 ```
 
-- Responds 202 with `{"status": "started", "symbols": 2}`. Returns 409 while a job is running and 503 when credentials are missing.
+- Symbols already saved for today are skipped. Responds 202 with `{"status": "started", "symbols": 2, "already_recorded": 0}`, or 200 with `{"status": "nothing to do", ...}` when every symbol is already saved. Returns 409 while a job is running and 503 when credentials are missing.
 - `GET /option-volume` returns one entry per symbol in `option_volume_daily`: `[{"symbol": "SPY", "average_call_volume": 12345.67, "average_put_volume": 9876.54}]`. Averages are the sum of each side divided by that symbol's row count, rounded to 2 decimals. Returns 503 if database settings are missing or the database is unavailable.
 - Each symbol's row is written to MySQL as soon as that symbol finishes, so the results are not held in memory. See Database below.
 - Console lines show progress as `X of total`. Skipped and failed symbols are appended to `option-volume-issues.log` in the project root (git-ignored), one line each with a timestamp, status, symbol, progress and reason.
 - A symbol with no chain (404) is skipped. A failed request for a symbol marks that symbol failed with no partial totals.
+- Scheduled run: at 16:00 server local time on each NYSE trading day, the job runs for every symbol in the `symbols` table that has no row for today. It does not run at startup and does not catch up missed days. To catch up, call `POST /option-volume` manually.
+- `OPTION_VOLUME_SYNC_ENABLED=false` turns the scheduled run off. `run.sh` sets it to `false` unless already set. The PC clock must be set to Central Time for the 16:00 run.
 - Responses: 422 for an invalid list, 409 if a job is already running, 503 if credentials or database settings are not set.
 
 ## Database
@@ -219,6 +221,7 @@ The `symbols` table holds the list that `GET /symbols` returns. A background tas
 - The service runs `app.main:app` with `.venv312` and no `--reload`, under your Windows account (the script prompts for its password). It starts at boot and restarts 5 seconds after a crash.
 - Output goes to `logs\service.log` in the project root (git-ignored, rotated at 10 MB).
 - Re-running the install script replaces the existing service. Remove it with `.\service\uninstall-service.ps1`.
+- Stopping the service waits up to 10 seconds for open requests and background jobs. Any still running after that are cancelled. Symbols already saved by `POST /option-volume` are kept, so rerunning the POST skips them. NSSM force-terminates the process if the stop takes longer than 15 seconds.
 - The service reads `.env` from the project root.
 
 ## Evaluating a put credit vertical
@@ -299,8 +302,9 @@ app/
   evaluation.py   Put credit vertical engine for /evaluate (CPU and CUDA kernels)
   analysis.py     Return, APR and CAGR metrics for /analyze
   option_job.py   Background job for /streamer-symbols that writes put streamer symbols to a file
-  option_volume.py Background job for /option-volume that sums call and put volume per symbol
+  option_volume.py Background job for /option-volume that sums call and put volume per symbol, plus the 16:00 scheduled run
   symbol_sync.py  Weekday 8am sync of the symbols table from Tastytrade
+  schedule.py     NYSE trading-day check and next-run calculation shared by the schedulers
 service/
   install-service.ps1   Installs the API as a Windows service with NSSM
   uninstall-service.ps1 Removes the Windows service
@@ -334,3 +338,5 @@ README.md         This file
 - Changed `GET /option-volume` to return per-symbol average daily call and put volume from `option_volume_daily`. Removed the in-memory job status.
 - `GET /symbols` now reads the `symbols` table. A scheduled sync at 08:00 on NYSE trading days upserts from Tastytrade and deletes symbols not seen that day. Removed the in-memory symbol cache.
 - Added Windows service scripts in `service/` (NSSM, port 8000 by default). Dev server moved to port 8001 in `run.sh`, which also sets `SYMBOL_SYNC_ENABLED=false` by default.
+- Added a 16:00 scheduled option volume run on NYSE trading days for symbols not yet saved today. `POST /option-volume` skips symbols already saved for today and returns 200 "nothing to do" when none are pending. Added `OPTION_VOLUME_SYNC_ENABLED`, default `false` in `run.sh`. Trading-day logic moved to `app/schedule.py`.
+- Service shutdown is bounded: uvicorn gets `--timeout-graceful-shutdown 10`, NSSM sets `AppStopMethodConsole` to 15000 ms, and `/ws/health` exits on disconnect instead of sleeping. Re-run `install-service.ps1` to apply.

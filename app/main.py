@@ -1,7 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from pymysql import MySQLError
 
 from app.analysis import analyze
@@ -10,7 +10,7 @@ from app.db import _settings as _db_settings
 from app.evaluation import evaluate
 from app.option_job import claim, run_option_job
 from app.option_volume import claim as claim_volume
-from app.option_volume import run_option_volume
+from app.option_volume import pending_symbols, run_option_volume, run_option_volume_scheduler
 from app.schemas import AnalyzeRequest, EvaluateRequest, MarketDataRequest, OptionJobRequest
 from app.symbol_sync import run_scheduler
 from app.tastytrade import (
@@ -23,13 +23,18 @@ from app.tastytrade import (
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    scheduler = asyncio.create_task(run_scheduler())
+    tasks = [
+        asyncio.create_task(run_scheduler()),
+        asyncio.create_task(run_option_volume_scheduler()),
+    ]
     try:
         yield
     finally:
-        scheduler.cancel()
-        with suppress(asyncio.CancelledError):
-            await scheduler
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
         await close_pool()
 
 
@@ -47,7 +52,10 @@ async def health_ws(ws: WebSocket) -> None:
     try:
         while True:
             await ws.send_json({"status": "ok"})
-            await asyncio.sleep(5)
+            with suppress(TimeoutError):
+                message = await asyncio.wait_for(ws.receive(), timeout=5)
+                if message["type"] == "websocket.disconnect":
+                    return
     except WebSocketDisconnect:
         pass
 
@@ -85,16 +93,24 @@ async def streamer_symbols(req: OptionJobRequest, background: BackgroundTasks) -
 
 
 @app.post("/option-volume", status_code=202)
-async def option_volume_job(req: MarketDataRequest, background: BackgroundTasks) -> dict:
+async def option_volume_job(
+    req: MarketDataRequest, background: BackgroundTasks, response: Response
+) -> dict:
     try:
         _settings()
         _db_settings()
+        pending, recorded = await pending_symbols(req.symbols)
     except (TastytradeNotConfigured, DatabaseNotConfigured) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    if not claim_volume(len(req.symbols)):
+    except MySQLError as exc:
+        raise HTTPException(status_code=503, detail=f"database unavailable: {exc}") from exc
+    if not pending:
+        response.status_code = 200
+        return {"status": "nothing to do", "symbols": 0, "already_recorded": recorded}
+    if not claim_volume(len(pending)):
         raise HTTPException(status_code=409, detail="an option volume job is already running")
-    background.add_task(run_option_volume, req.symbols)
-    return {"status": "started", "symbols": len(req.symbols)}
+    background.add_task(run_option_volume, pending)
+    return {"status": "started", "symbols": len(pending), "already_recorded": recorded}
 
 
 @app.get("/option-volume")

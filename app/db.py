@@ -17,6 +17,8 @@ VALUES (%s, %s, %s, %s)
 ON DUPLICATE KEY UPDATE symbol = symbol
 """
 
+SELECT_RECORDED_SYMBOLS = "SELECT symbol FROM option_volume_daily WHERE trade_date = %s"
+
 SELECT_AVERAGE_VOLUMES = """
 SELECT symbol, AVG(call_volume) AS average_call_volume, AVG(put_volume) AS average_put_volume
 FROM option_volume_daily
@@ -69,6 +71,13 @@ async def save_option_volume(symbol: str, trade_date: date, call_volume: int, pu
     pool = await _get_pool()
     async with pool.acquire() as conn, conn.cursor() as cur:
         await cur.execute(INSERT_OPTION_VOLUME, (symbol, trade_date, call_volume, put_volume))
+
+
+async def fetch_recorded_symbols(trade_date: date) -> set[str]:
+    pool = await _get_pool()
+    async with pool.acquire() as conn, conn.cursor() as cur:
+        await cur.execute(SELECT_RECORDED_SYMBOLS, (trade_date,))
+        return {row[0] for row in await cur.fetchall()}
 
 
 async def fetch_average_volumes() -> list[dict]:
