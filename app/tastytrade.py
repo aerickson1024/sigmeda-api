@@ -4,7 +4,6 @@ import asyncio
 import os
 import random
 import time
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import httpx
@@ -17,7 +16,6 @@ USER_AGENT = "sigmeda-api/1.0"
 DEFAULT_TOKEN_LIFETIME_S = 900
 TOKEN_REFRESH_MARGIN_S = 60
 TIMEOUT_S = 10.0
-SYMBOLS_TTL_S = 3600
 PAGE_SIZE = 200
 MAX_ATTEMPTS = 4
 RATE_LIMIT_WAITS_S = (1, 2, 3, 5, 8)
@@ -65,23 +63,6 @@ class _TokenCache:
 
 
 _tokens = _TokenCache()
-
-
-class _SymbolCache:
-    def __init__(self) -> None:
-        self._items: list[dict] = []
-        self._expires_at = 0.0
-        self._lock = asyncio.Lock()
-
-    async def get(self, fetch: Callable[[], Awaitable[list[dict]]]) -> list[dict]:
-        async with self._lock:
-            if time.monotonic() >= self._expires_at:
-                self._items = await fetch()
-                self._expires_at = time.monotonic() + SYMBOLS_TTL_S
-            return self._items
-
-
-_symbols = _SymbolCache()
 
 
 def _settings() -> tuple[str, str]:
@@ -167,7 +148,7 @@ async def _fetch_all_symbols(secret: str, refresh: str) -> list[dict]:
 
 async def fetch_symbols() -> list[dict]:
     secret, refresh = _settings()
-    return await _symbols.get(lambda: _fetch_all_symbols(secret, refresh))
+    return await _fetch_all_symbols(secret, refresh)
 
 
 _market_cache: dict[str, tuple[float, dict]] = {}

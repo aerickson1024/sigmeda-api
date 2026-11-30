@@ -1,4 +1,4 @@
-"""MySQL connection pool and the option volume writer."""
+"""MySQL connection pool, the option volume writer and the symbols table."""
 
 import os
 from datetime import date
@@ -23,6 +23,19 @@ FROM option_volume_daily
 GROUP BY symbol
 ORDER BY symbol
 """
+
+SYMBOLS_UPSERT = """
+INSERT INTO symbols (symbol, short_description, updated_date)
+VALUES (%s, %s, %s)
+ON DUPLICATE KEY UPDATE
+  short_description = VALUES(short_description),
+  updated_date = VALUES(updated_date)
+"""
+
+SYMBOLS_DELETE_STALE = "DELETE FROM symbols WHERE updated_date < %s"
+SELECT_SYMBOL_NAMES = "SELECT symbol FROM symbols"
+SELECT_SYMBOLS = "SELECT symbol, short_description FROM symbols ORDER BY symbol"
+SYMBOLS_CHUNK_SIZE = 1000
 
 
 class DatabaseNotConfigured(Exception):
@@ -71,6 +84,49 @@ async def fetch_average_volumes() -> list[dict]:
         }
         for row in rows
     ]
+
+
+async def count_symbols() -> int:
+    pool = await _get_pool()
+    async with pool.acquire() as conn, conn.cursor() as cur:
+        await cur.execute("SELECT COUNT(*) FROM symbols")
+        (count,) = await cur.fetchone()
+    return int(count)
+
+
+async def fetch_symbol_rows() -> list[dict]:
+    pool = await _get_pool()
+    async with pool.acquire() as conn, conn.cursor(aiomysql.DictCursor) as cur:
+        await cur.execute(SELECT_SYMBOLS)
+        return await cur.fetchall()
+
+
+async def sync_symbols(items: list[dict], today: date) -> dict[str, int]:
+    """Upsert every item stamped with today, then delete rows not stamped today, in one transaction."""
+    by_symbol = {
+        item["symbol"]: (item["symbol"], item.get("short_description"), today) for item in items
+    }
+    rows = list(by_symbol.values())
+    pool = await _get_pool()
+    async with pool.acquire() as conn, conn.cursor() as cur:
+        await cur.execute("START TRANSACTION")
+        try:
+            await cur.execute(SELECT_SYMBOL_NAMES)
+            existing = {row[0] for row in await cur.fetchall()}
+            for start in range(0, len(rows), SYMBOLS_CHUNK_SIZE):
+                await cur.executemany(SYMBOLS_UPSERT, rows[start : start + SYMBOLS_CHUNK_SIZE])
+            await cur.execute(SYMBOLS_DELETE_STALE, (today,))
+            removed = cur.rowcount
+            await cur.execute("COMMIT")
+        except BaseException:
+            await cur.execute("ROLLBACK")
+            raise
+    incoming = set(by_symbol)
+    return {
+        "inserted": len(incoming - existing),
+        "updated": len(incoming & existing),
+        "removed": removed,
+    }
 
 
 async def close_pool() -> None:

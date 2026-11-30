@@ -1,30 +1,36 @@
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pymysql import MySQLError
 
 from app.analysis import analyze
-from app.db import DatabaseNotConfigured, close_pool, fetch_average_volumes
+from app.db import DatabaseNotConfigured, close_pool, fetch_average_volumes, fetch_symbol_rows
 from app.db import _settings as _db_settings
 from app.evaluation import evaluate
 from app.option_job import claim, run_option_job
 from app.option_volume import claim as claim_volume
 from app.option_volume import run_option_volume
 from app.schemas import AnalyzeRequest, EvaluateRequest, MarketDataRequest, OptionJobRequest
+from app.symbol_sync import run_scheduler
 from app.tastytrade import (
     TastytradeError,
     TastytradeNotConfigured,
     _settings,
     fetch_market_data,
-    fetch_symbols,
 )
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    yield
-    await close_pool()
+    scheduler = asyncio.create_task(run_scheduler())
+    try:
+        yield
+    finally:
+        scheduler.cancel()
+        with suppress(asyncio.CancelledError):
+            await scheduler
+        await close_pool()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -49,11 +55,11 @@ async def health_ws(ws: WebSocket) -> None:
 @app.get("/symbols")
 async def symbols() -> dict:
     try:
-        return {"items": await fetch_symbols()}
-    except TastytradeNotConfigured as exc:
+        return {"items": await fetch_symbol_rows()}
+    except DatabaseNotConfigured as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except TastytradeError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except MySQLError as exc:
+        raise HTTPException(status_code=503, detail=f"database unavailable: {exc}") from exc
 
 
 @app.post("/market-data")

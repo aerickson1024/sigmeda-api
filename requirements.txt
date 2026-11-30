@@ -3,6 +3,7 @@ uvicorn[standard]
 httpx
 python-dotenv
 aiomysql
+holidays
 numpy
 numba
 cupy-cuda12x[ctk]

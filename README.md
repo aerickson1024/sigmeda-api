@@ -9,7 +9,7 @@ Simulated results are not market predictions.
 | Method | Path       | Purpose                                                              |
 |--------|------------|----------------------------------------------------------------------|
 | GET    | `/health`  | Liveness check. Returns `{"status": "ok"}`.                          |
-| GET    | `/symbols` | Active, liquid stock and ETF symbols from Tastytrade. Needs credentials, see below. |
+| GET    | `/symbols` | Active, liquid stock and ETF symbols from the `symbols` table, refreshed weekdays at 08:00. Needs database settings, see below. |
 | POST   | `/market-data` | Volume and IV rank for a list of symbols (up to 10,000). Needs credentials, see below. |
 | POST   | `/streamer-symbols` | Starts a background job that writes put streamer symbols to `option-put-streamer-symbols.txt`. Needs credentials, see below. |
 | POST   | `/option-volume` | Starts a background job that sums call and put volume per symbol across 20 to 50 DTE expirations. Needs credentials, see below. |
@@ -17,15 +17,15 @@ Simulated results are not market predictions.
 
 ## Tastytrade stock data
 
-`GET /symbols` pages through `GET /instruments/equities/active` on the Tastytrade REST API (production, `https://api.tastyworks.com`) and returns every active symbol with `is-illiquid` set to `false`. `short_description` is Tastytrade's `short-description`. Stocks and ETFs only; indices, futures and crypto are not included.
+The symbol sync pages through `GET /instruments/equities/active` on the Tastytrade REST API (production, `https://api.tastyworks.com`) and returns every active symbol with `is-illiquid` set to `false`. `short_description` is Tastytrade's `short-description`. Stocks and ETFs only; indices, futures and crypto are not included.
 
 ```json
 {"items": [{"symbol": "SPY", "short_description": "SPDR S&P 500 ETF TRUST"}, {"symbol": "AAPL", "short_description": "APPLE INC"}]}
 ```
 
-- The symbol list is cached in memory for 1 hour (`SYMBOLS_TTL_S` in `app/tastytrade.py`). The first call after startup or expiry is slower because it pages through the full list.
+- `GET /symbols` does not call Tastytrade. It reads the `symbols` table, which the daily sync fills (see Symbol sync below).
 - Access tokens last 15 minutes. They are refreshed from the refresh token and cached in memory.
-- Responses: 503 if credentials are not set, 502 if Tastytrade fails or cannot be reached.
+- Responses: 503 if database settings are missing or the database is unavailable.
 - Tastytrade requests are retried on HTTP 429 up to 5 times, waiting 1, 2, 3, 5 and 8 seconds. A 5xx or network error is retried with exponential backoff and jitter (up to 4 attempts, `Retry-After` honored up to 8 s).
 
 ## Market data
@@ -89,6 +89,7 @@ python -m uv pip install --python .venv312/Scripts/python.exe -r requirements.tx
 
 - `fastapi` and `uvicorn[standard]` for the web server.
 - `httpx` for calls to Tastytrade and `python-dotenv` to read `.env`.
+- `holidays` for the NYSE holiday calendar used by the symbol sync.
 - `numpy` and `numba` for the CPU path.
 - `numba` runs the CPU kernel in parallel across cores.
 - `cupy-cuda12x[ctk]` for the GPU path. The `[ctk]` extra installs the CUDA headers that CuPy needs.
@@ -113,9 +114,9 @@ Or use the helper script from the project root (Git Bash):
 bash run.sh
 ```
 
-The script passes any extra arguments through to uvicorn, for example `bash run.sh --port 8001`.
+The script serves on port 8001 by default. Extra arguments go to uvicorn, so `bash run.sh --port 9000` overrides the port. The script sets `SYMBOL_SYNC_ENABLED=false` unless it is already set, so the daily sync does not run in development.
 
-The server listens on `http://127.0.0.1:8000`. Interactive API docs are at `http://127.0.0.1:8000/docs`.
+The dev server listens on `http://127.0.0.1:8001`, with interactive API docs at `http://127.0.0.1:8001/docs`. The Windows service uses port 8000, see Windows service below.
 
 ## Using the API
 
@@ -172,6 +173,21 @@ CREATE TABLE option_volume_daily (
 GRANT SELECT, INSERT ON sigmeda.option_volume_daily TO 'wonton'@'localhost';
 ```
 
+Create the symbols table once, as a MySQL admin. Each symbol appears once, keyed by `symbol`. `updated_date` is the date of the last sync that saw it.
+
+```sql
+USE sigmeda;
+
+CREATE TABLE symbols (
+  symbol            VARCHAR(32)  NOT NULL,
+  short_description VARCHAR(512) NULL,
+  updated_date      DATE         NOT NULL,
+  PRIMARY KEY (symbol)
+) ENGINE=InnoDB;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON sigmeda.symbols TO 'wonton'@'localhost';
+```
+
 Add these to `.env` (git-ignored):
 
 ```
@@ -181,6 +197,29 @@ DB_USER=wonton
 DB_PASSWORD=your-password
 DB_NAME=sigmeda
 ```
+
+## Symbol sync
+
+The `symbols` table holds the list that `GET /symbols` returns. A background task in the API process refreshes it at 08:00 server local time on each NYSE trading day (Monday to Friday, skipping NYSE holidays).
+
+- Each run upserts every symbol from Tastytrade. New symbols are inserted with today's date, existing ones are updated with today's date, and rows not updated today are deleted.
+- If the table is empty at startup, the sync runs once right away. Missed runs are not caught up otherwise.
+- A failed or empty Tastytrade fetch leaves the table unchanged. Results print to the console with a `[symbols-sync]` prefix.
+- `SYMBOL_SYNC_ENABLED=false` turns the scheduler off.
+
+## Windows service
+
+`service/install-service.ps1` installs the API as the Windows service `sigmeda-api` through [NSSM](https://nssm.cc). It listens on `http://127.0.0.1:8000` by default. Install NSSM first with `winget install NSSM.NSSM`, then run from an elevated PowerShell in the project root:
+
+```powershell
+.\service\install-service.ps1
+.\service\install-service.ps1 -Port 9000
+```
+
+- The service runs `app.main:app` with `.venv312` and no `--reload`, under your Windows account (the script prompts for its password). It starts at boot and restarts 5 seconds after a crash.
+- Output goes to `logs\service.log` in the project root (git-ignored, rotated at 10 MB).
+- Re-running the install script replaces the existing service. Remove it with `.\service\uninstall-service.ps1`.
+- The service reads `.env` from the project root.
 
 ## Evaluating a put credit vertical
 
@@ -261,6 +300,10 @@ app/
   analysis.py     Return, APR and CAGR metrics for /analyze
   option_job.py   Background job for /streamer-symbols that writes put streamer symbols to a file
   option_volume.py Background job for /option-volume that sums call and put volume per symbol
+  symbol_sync.py  Weekday 8am sync of the symbols table from Tastytrade
+service/
+  install-service.ps1   Installs the API as a Windows service with NSSM
+  uninstall-service.ps1 Removes the Windows service
 requirements.txt  Python dependencies
 .gitignore        Ignores virtual environments, caches and .env files
 README.md         This file
@@ -289,3 +332,5 @@ README.md         This file
 - Added `POST /streamer-symbols`: background job that collects put streamer symbols from nested option chains (20 to 50 DTE) into `option-put-streamer-symbols.txt`, with completion printed to the console.
 - Added `POST /option-volume` and `GET /option-volume`: background job that sums call and put volume per symbol across expirations with 20 to 50 DTE.
 - Changed `GET /option-volume` to return per-symbol average daily call and put volume from `option_volume_daily`. Removed the in-memory job status.
+- `GET /symbols` now reads the `symbols` table. A scheduled sync at 08:00 on NYSE trading days upserts from Tastytrade and deletes symbols not seen that day. Removed the in-memory symbol cache.
+- Added Windows service scripts in `service/` (NSSM, port 8000 by default). Dev server moved to port 8001 in `run.sh`, which also sets `SYMBOL_SYNC_ENABLED=false` by default.

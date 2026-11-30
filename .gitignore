@@ -6,3 +6,4 @@ __pycache__/
 option-put-streamer-symbols.txt
 option-put-streamer-symbols.txt.tmp
 option-volume-issues.log
+logs/
