@@ -1,7 +1,7 @@
 """MySQL connection pool, the option volume writer and the symbols table."""
 
 import os
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import aiomysql
@@ -43,6 +43,13 @@ SYMBOLS_CHUNK_SIZE = 1000
 INSERT_TABLE_UPDATE_LOG = """
 INSERT INTO table_update_log (logged_at, table_name, success, message)
 VALUES (%s, %s, %s, %s)
+"""
+
+SELECT_TABLE_UPDATE_LOG_FOR_DAY = """
+SELECT id, logged_at, table_name, success, message
+FROM table_update_log
+WHERE logged_at >= %s AND logged_at < %s
+ORDER BY logged_at, id
 """
 
 
@@ -147,6 +154,15 @@ async def log_table_update(table_name: str, success: bool, message: str | None =
             )
     except Exception as exc:
         print(f"[table-log] could not write {table_name} entry: {exc!r}", flush=True)
+
+
+async def fetch_table_update_log(day: date) -> list[dict]:
+    start = datetime.combine(day, time.min)
+    pool = await _get_pool()
+    async with pool.acquire() as conn, conn.cursor(aiomysql.DictCursor) as cur:
+        await cur.execute(SELECT_TABLE_UPDATE_LOG_FOR_DAY, (start, start + timedelta(days=1)))
+        rows = await cur.fetchall()
+    return [{**row, "success": bool(row["success"])} for row in rows]
 
 
 async def close_pool() -> None:

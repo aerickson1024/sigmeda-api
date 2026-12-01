@@ -1,11 +1,18 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from datetime import date
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pymysql import MySQLError
 
 from app.analysis import analyze
-from app.db import DatabaseNotConfigured, close_pool, fetch_average_volumes, fetch_symbol_rows
+from app.db import (
+    DatabaseNotConfigured,
+    close_pool,
+    fetch_average_volumes,
+    fetch_symbol_rows,
+    fetch_table_update_log,
+)
 from app.db import _settings as _db_settings
 from app.evaluate_batch import run_evaluate_batch
 from app.evaluation import evaluate
@@ -118,6 +125,16 @@ async def option_volume_job(req: MarketDataRequest, background: BackgroundTasks)
 async def option_volume_averages() -> list[dict]:
     try:
         return await fetch_average_volumes()
+    except DatabaseNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except MySQLError as exc:
+        raise HTTPException(status_code=503, detail=f"database unavailable: {exc}") from exc
+
+
+@app.get("/table-update-log")
+async def table_update_log(day: date = Query(alias="date")) -> dict:
+    try:
+        return {"items": await fetch_table_update_log(day)}
     except DatabaseNotConfigured as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except MySQLError as exc:

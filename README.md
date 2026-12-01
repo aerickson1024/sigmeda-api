@@ -14,6 +14,7 @@ Simulated results are not market predictions.
 | POST   | `/streamer-symbols` | Starts a background job that writes put streamer symbols to `option-put-streamer-symbols.txt`. Needs credentials, see below. |
 | POST   | `/option-volume` | Starts a background job that sums call and put volume per symbol across 20 to 50 DTE expirations. Needs credentials, see below. |
 | GET    | `/option-volume` | Returns average daily call and put volume per symbol from the database. |
+| GET    | `/table-update-log?date=YYYY-MM-DD` | Returns the `table_update_log` entries logged on that date (server local time). Needs database settings, see below. |
 | POST   | `/option-chain` | Deprecated, use `/ws/evaluate`. Picks the expiration nearest `target_dte` and returns put strikes in a delta band, with mid, IV and delta, plus 30-day realized volatility. Needs credentials, see below. |
 | WS     | `/ws/evaluate` | Evaluates a batch of symbols. Streams per-symbol status and results, keeping five dxLink sessions busy. See Batch evaluation below. |
 
@@ -230,6 +231,8 @@ CREATE TABLE table_update_log (
 GRANT SELECT, INSERT ON sigmeda.table_update_log TO 'wonton'@'localhost';
 ```
 
+Get one day's entries with `GET /table-update-log?date=2026-12-01`. A missing or invalid `date` returns 422.
+
 Add these to `.env` (git-ignored):
 
 ```
@@ -397,3 +400,4 @@ README.md         This file
 - Added a 16:00 scheduled option volume run on NYSE trading days for symbols not yet saved today. `POST /option-volume` skips symbols already saved for today and returns 200 "nothing to do" when none are pending. Added `OPTION_VOLUME_SYNC_ENABLED`, default `false` in `run.sh`. Trading-day logic moved to `app/schedule.py`.
 - Service shutdown is bounded: uvicorn gets `--timeout-graceful-shutdown 10`, NSSM sets `AppStopMethodConsole` to 15000 ms, and `/ws/health` exits on disconnect instead of sleeping. Re-run `install-service.ps1` to apply.
 - `option_volume_daily` now keeps a per-day high-water mark. Every run processes all requested symbols and raises each side's volume only when it is higher than the stored value. `POST /option-volume` no longer skips symbols or returns "nothing to do". Averages exclude today's row. Added `UPDATE` to the grant on `option_volume_daily`.
+- Added `GET /table-update-log?date=YYYY-MM-DD`: returns that day's `table_update_log` entries, oldest first.
