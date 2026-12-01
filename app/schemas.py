@@ -73,3 +73,46 @@ class MarketDataRequest(BaseModel):
 
 class OptionJobRequest(MarketDataRequest):
     pass
+
+
+class OptionChainRequest(BaseModel):
+    symbol: str = Field(min_length=1, max_length=32)
+    target_dte: int = Field(default=45, ge=1, le=365)
+    min_delta: float = Field(gt=0, lt=1)
+    max_delta: float = Field(gt=0, le=1)
+    width: float = Field(gt=0)
+    close_dte: int = Field(ge=0)
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def normalize_symbol(cls, value):
+        return value.strip().upper() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def check_range(self):
+        if self.min_delta >= self.max_delta:
+            raise ValueError("min_delta must be below max_delta")
+        if self.close_dte >= self.target_dte:
+            raise ValueError("close_dte must be below target_dte")
+        return self
+
+
+class EvaluateBatchRequest(MarketDataRequest):
+    target_dte: int = Field(default=45, ge=1, le=365)
+    min_delta: float = Field(gt=0, lt=1)
+    max_delta: float = Field(gt=0, le=1)
+    width: float = Field(gt=0)
+    close_dte: int = Field(ge=0)
+    risk_free_rate: float = Field(ge=-0.1, le=1)
+    drift: float = Field(ge=-1, le=5)
+    profit_target: float = Field(gt=0, le=1)
+    stop_loss: Optional[float] = Field(default=None, gt=0)
+    paths: int = Field(default=PATHS, ge=MIN_PATHS, le=MAX_PATHS)
+
+    @model_validator(mode="after")
+    def check_range(self):
+        if self.min_delta >= self.max_delta:
+            raise ValueError("min_delta must be below max_delta")
+        if self.close_dte >= self.target_dte:
+            raise ValueError("close_dte must be below target_dte")
+        return self

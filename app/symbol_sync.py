@@ -4,7 +4,7 @@ import asyncio
 import os
 from datetime import date, datetime, time
 
-from app.db import count_symbols, sync_symbols
+from app.db import count_symbols, log_table_update, sync_symbols
 from app.schedule import next_run
 from app.tastytrade import TastytradeError, fetch_symbols
 
@@ -20,16 +20,16 @@ async def run_symbol_sync() -> None:
         items = await fetch_symbols()
     except TastytradeError as exc:
         print(f"[symbols-sync] skipped, fetch failed: {exc}", flush=True)
+        await log_table_update("symbols", False, f"fetch failed: {exc}")
         return
     if not items:
         print("[symbols-sync] skipped, Tastytrade returned no symbols", flush=True)
+        await log_table_update("symbols", False, "Tastytrade returned no symbols")
         return
     result = await sync_symbols(items, date.today())
-    print(
-        f"[symbols-sync] inserted={result['inserted']} updated={result['updated']} "
-        f"removed={result['removed']}",
-        flush=True,
-    )
+    summary = f"inserted={result['inserted']} updated={result['updated']} removed={result['removed']}"
+    print(f"[symbols-sync] {summary}", flush=True)
+    await log_table_update("symbols", True, summary)
 
 
 async def _attempt() -> None:
@@ -37,6 +37,7 @@ async def _attempt() -> None:
         await run_symbol_sync()
     except Exception as exc:
         print(f"[symbols-sync] failed: {exc!r}", flush=True)
+        await log_table_update("symbols", False, f"failed: {exc!r}")
 
 
 async def _table_is_empty() -> bool:

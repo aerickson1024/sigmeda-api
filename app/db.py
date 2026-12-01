@@ -1,7 +1,7 @@
 """MySQL connection pool, the option volume writer and the symbols table."""
 
 import os
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import aiomysql
@@ -14,14 +14,15 @@ _pool: aiomysql.Pool | None = None
 INSERT_OPTION_VOLUME = """
 INSERT INTO option_volume_daily (symbol, trade_date, call_volume, put_volume)
 VALUES (%s, %s, %s, %s)
-ON DUPLICATE KEY UPDATE symbol = symbol
+ON DUPLICATE KEY UPDATE
+  call_volume = GREATEST(call_volume, VALUES(call_volume)),
+  put_volume = GREATEST(put_volume, VALUES(put_volume))
 """
-
-SELECT_RECORDED_SYMBOLS = "SELECT symbol FROM option_volume_daily WHERE trade_date = %s"
 
 SELECT_AVERAGE_VOLUMES = """
 SELECT symbol, AVG(call_volume) AS average_call_volume, AVG(put_volume) AS average_put_volume
 FROM option_volume_daily
+WHERE trade_date < %s
 GROUP BY symbol
 ORDER BY symbol
 """
@@ -38,6 +39,11 @@ SYMBOLS_DELETE_STALE = "DELETE FROM symbols WHERE updated_date < %s"
 SELECT_SYMBOL_NAMES = "SELECT symbol FROM symbols"
 SELECT_SYMBOLS = "SELECT symbol, short_description FROM symbols ORDER BY symbol"
 SYMBOLS_CHUNK_SIZE = 1000
+
+INSERT_TABLE_UPDATE_LOG = """
+INSERT INTO table_update_log (logged_at, table_name, success, message)
+VALUES (%s, %s, %s, %s)
+"""
 
 
 class DatabaseNotConfigured(Exception):
@@ -73,17 +79,10 @@ async def save_option_volume(symbol: str, trade_date: date, call_volume: int, pu
         await cur.execute(INSERT_OPTION_VOLUME, (symbol, trade_date, call_volume, put_volume))
 
 
-async def fetch_recorded_symbols(trade_date: date) -> set[str]:
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(SELECT_RECORDED_SYMBOLS, (trade_date,))
-        return {row[0] for row in await cur.fetchall()}
-
-
 async def fetch_average_volumes() -> list[dict]:
     pool = await _get_pool()
     async with pool.acquire() as conn, conn.cursor(aiomysql.DictCursor) as cur:
-        await cur.execute(SELECT_AVERAGE_VOLUMES)
+        await cur.execute(SELECT_AVERAGE_VOLUMES, (date.today(),))
         rows = await cur.fetchall()
     return [
         {
@@ -136,6 +135,18 @@ async def sync_symbols(items: list[dict], today: date) -> dict[str, int]:
         "updated": len(incoming & existing),
         "removed": removed,
     }
+
+
+async def log_table_update(table_name: str, success: bool, message: str | None = None) -> None:
+    try:
+        pool = await _get_pool()
+        async with pool.acquire() as conn, conn.cursor() as cur:
+            await cur.execute(
+                INSERT_TABLE_UPDATE_LOG,
+                (datetime.now(), table_name, success, message[:1024] if message else None),
+            )
+    except Exception as exc:
+        print(f"[table-log] could not write {table_name} entry: {exc!r}", flush=True)
 
 
 async def close_pool() -> None:

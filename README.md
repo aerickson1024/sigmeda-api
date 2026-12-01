@@ -14,6 +14,28 @@ Simulated results are not market predictions.
 | POST   | `/streamer-symbols` | Starts a background job that writes put streamer symbols to `option-put-streamer-symbols.txt`. Needs credentials, see below. |
 | POST   | `/option-volume` | Starts a background job that sums call and put volume per symbol across 20 to 50 DTE expirations. Needs credentials, see below. |
 | GET    | `/option-volume` | Returns average daily call and put volume per symbol from the database. |
+| POST   | `/option-chain` | Deprecated, use `/ws/evaluate`. Picks the expiration nearest `target_dte` and returns put strikes in a delta band, with mid, IV and delta, plus 30-day realized volatility. Needs credentials, see below. |
+| WS     | `/ws/evaluate` | Evaluates a batch of symbols. Streams per-symbol status and results, keeping five dxLink sessions busy. See Batch evaluation below. |
+
+## Option chain
+
+Deprecated: `POST /option-chain` is kept for single-symbol use. Batch callers should use `/ws/evaluate`.
+
+`POST /option-chain` takes one symbol and returns the put strikes needed for a credit spread evaluation. It reads the nested chain for expirations with `close_dte` < DTE, picks the one nearest `target_dte`, and keeps short puts with `|delta|` in `[min_delta, max_delta]`. Each kept short strike also gets its long put at `strike - width`, so the long leg is returned even when its delta is outside the band. Greeks and quotes come from dxLink (FULL feed, Greeks and Quote events). Realized volatility is `historical-volatility-30-day` from `/market-metrics`, which Tastytrade reports in percent (30.97 means 30.97%). The API divides it by 100 and returns a fraction.
+
+```json
+{"symbol": "SPY", "target_dte": 45, "min_delta": 0.20, "max_delta": 0.35, "width": 10, "close_dte": 21}
+```
+
+```json
+{"symbol": "SPY", "expiration": "2026-12-18", "dte": 45, "spot": 210.5, "realized_vol": 0.18, "strikes": [{"strike": 195.0, "mid": 0.4, "iv": 0.27, "delta": -0.12}]}
+```
+
+- Responses: 422 for an invalid body (`min_delta` must be below `max_delta`, `close_dte` below `target_dte`), 404 when no expiration qualifies, 503 when credentials are missing, 502 when Tastytrade or dxLink fails.
+- Checked live for SPY only: dxLink FULL events carry no `eventType` (the type is inferred from the fields), and the 30-day volatility arrives in percent. Symbols with $2.50 or $5 strike spacing are untested, and a short strike is dropped when no put exists at `strike - width`.
+- Each dxLink connection is closed when its request finishes. A process-wide semaphore (`DXLINK_SESSION_LIMIT = 5` in `app/option_chain.py`) caps concurrent connections at Tastytrade's limit of five per credential set. Extra requests wait for a free slot instead of failing.
+- The dxLink client uses the `websockets` package directly, not an SDK. Its dependency is in `requirements.txt`.
+- The pure selection functions (`select_expiration`, `put_legs`, `select_strikes`) are tested in `tests/test_option_chain.py`. The tests need `pytest`, which is not in `requirements.txt`.
 
 ## Tastytrade stock data
 
@@ -145,18 +167,18 @@ curl.exe http://127.0.0.1:8000/health
 {"symbols": ["SPY", "AAPL"]}
 ```
 
-- Symbols already saved for today are skipped. Responds 202 with `{"status": "started", "symbols": 2, "already_recorded": 0}`, or 200 with `{"status": "nothing to do", ...}` when every symbol is already saved. Returns 409 while a job is running and 503 when credentials are missing.
-- `GET /option-volume` returns one entry per symbol in `option_volume_daily`: `[{"symbol": "SPY", "average_call_volume": 12345.67, "average_put_volume": 9876.54}]`. Averages are the sum of each side divided by that symbol's row count, rounded to 2 decimals. Returns 503 if database settings are missing or the database is unavailable.
+- Every symbol in the request is processed on every call, including symbols already saved today. Responds 202 with `{"status": "started", "symbols": 2}`. Returns 409 while a job is running and 503 when credentials are missing.
+- `GET /option-volume` returns one entry per symbol that has a row dated before today: `[{"symbol": "SPY", "average_call_volume": 12345.67, "average_put_volume": 9876.54}]`. Averages are the sum of each side divided by that symbol's row count, rounded to 2 decimals. Today's row is excluded until tomorrow. Returns 503 if database settings are missing or the database is unavailable.
 - Each symbol's row is written to MySQL as soon as that symbol finishes, so the results are not held in memory. See Database below.
 - Console lines show progress as `X of total`. Skipped and failed symbols are appended to `option-volume-issues.log` in the project root (git-ignored), one line each with a timestamp, status, symbol, progress and reason.
 - A symbol with no chain (404) is skipped. A failed request for a symbol marks that symbol failed with no partial totals.
-- Scheduled run: at 16:00 server local time on each NYSE trading day, the job runs for every symbol in the `symbols` table that has no row for today. It does not run at startup and does not catch up missed days. To catch up, call `POST /option-volume` manually.
+- Scheduled run: at 16:00 server local time on each NYSE trading day, the job runs for every symbol in the `symbols` table. It does not run at startup and does not catch up missed days. To catch up, call `POST /option-volume` manually.
 - `OPTION_VOLUME_SYNC_ENABLED=false` turns the scheduled run off. `run.sh` sets it to `false` unless already set. The PC clock must be set to Central Time for the 16:00 run.
 - Responses: 422 for an invalid list, 409 if a job is already running, 503 if credentials or database settings are not set.
 
 ## Database
 
-Option volume results are stored in MySQL table `option_volume_daily` in database `sigmeda`. Each symbol has at most one row per day, keyed by `(symbol, trade_date)`, so the number of rows for a symbol is the number of days recorded. The trade date is the server's local date. A second run on the same day keeps the first row and ignores the rest.
+Option volume results are stored in MySQL table `option_volume_daily` in database `sigmeda`. Each symbol has at most one row per day, keyed by `(symbol, trade_date)`, so the number of rows for a symbol is the number of days recorded. The trade date is the server's local date. Each run on a day raises that day's call and put volume to the highest value seen so far, per side, and never lowers it. The first run of a new day creates a new row, even if its volumes are lower than the previous day's.
 
 Create the table once, as a MySQL admin:
 
@@ -172,7 +194,7 @@ CREATE TABLE option_volume_daily (
   KEY idx_trade_date (trade_date)
 ) ENGINE=InnoDB;
 
-GRANT SELECT, INSERT ON sigmeda.option_volume_daily TO 'wonton'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON sigmeda.option_volume_daily TO 'wonton'@'localhost';
 ```
 
 Create the symbols table once, as a MySQL admin. Each symbol appears once, keyed by `symbol`. `updated_date` is the date of the last sync that saw it.
@@ -188,6 +210,24 @@ CREATE TABLE symbols (
 ) ENGINE=InnoDB;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON sigmeda.symbols TO 'wonton'@'localhost';
+```
+
+Create the update log once, as a MySQL admin. Each symbols sync and option volume run writes one row here with the time, the table name, whether it succeeded, and a message.
+
+```sql
+USE sigmeda;
+
+CREATE TABLE table_update_log (
+  id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  logged_at   DATETIME        NOT NULL,
+  table_name  VARCHAR(64)     NOT NULL,
+  success     BOOLEAN         NOT NULL,
+  message     VARCHAR(1024)   NULL,
+  PRIMARY KEY (id),
+  KEY idx_table_logged (table_name, logged_at)
+) ENGINE=InnoDB;
+
+GRANT SELECT, INSERT ON sigmeda.table_update_log TO 'wonton'@'localhost';
 ```
 
 Add these to `.env` (git-ignored):
@@ -221,10 +261,25 @@ The `symbols` table holds the list that `GET /symbols` returns. A background tas
 - The service runs `app.main:app` with `.venv312` and no `--reload`, under your Windows account (the script prompts for its password). It starts at boot and restarts 5 seconds after a crash.
 - Output goes to `logs\service.log` in the project root (git-ignored, rotated at 10 MB).
 - Re-running the install script replaces the existing service. Remove it with `.\service\uninstall-service.ps1`.
-- Stopping the service waits up to 10 seconds for open requests and background jobs. Any still running after that are cancelled. Symbols already saved by `POST /option-volume` are kept, so rerunning the POST skips them. NSSM force-terminates the process if the stop takes longer than 15 seconds.
+- Stopping the service waits up to 10 seconds for open requests and background jobs. Any still running after that are cancelled. Symbols already saved by `POST /option-volume` are kept, and rerunning the POST raises today's volumes to any higher values. NSSM force-terminates the process if the stop takes longer than 15 seconds.
 - The service reads `.env` from the project root.
 
+## Batch evaluation (WebSocket)
+
+`/ws/evaluate` takes a whole selection and streams results. The first message is a JSON request with the same fields as the Evaluate page's parameters:
+
+```json
+{"symbols": ["SPY", "AAPL"], "target_dte": 45, "min_delta": 0.20, "max_delta": 0.35, "width": 10, "close_dte": 21, "risk_free_rate": 0.05, "drift": 0.08, "profit_target": 0.5, "stop_loss": null, "paths": 200000000}
+```
+
+- Five fetch workers take symbols from a queue. Each fetches a chain over dxLink and hands it to a single simulation worker, so a symbol is simulated as soon as its chain is ready. A worker that finishes a symbol takes the next one from the queue.
+- Server messages: `{"type": "status", "symbol", "status": "loading" | "simulating"}`, then `{"type": "result", "symbol", "expiration", "dte", "spreads"}` or `{"type": "error", "symbol", "detail"}`. A symbol with no strikes in range gets a `result` with an empty `spreads` list and is not simulated. A final `{"type": "complete"}` ends the batch.
+- A bad request gets `{"type": "error", "detail"}` and the socket closes. A failing symbol does not stop the others.
+- If the client disconnects, pending work is cancelled. A simulation already running in a thread finishes, but its result is discarded.
+
 ## Evaluating a put credit vertical
+
+Deprecated: `POST /evaluate` is kept for single-spread use. Batch callers should use `/ws/evaluate`.
 
 `POST /evaluate` returns the expected value of each put credit vertical in a request. The caller supplies the strikes (mid, IV, delta) from tastytrade. The endpoint does not choose candidates and does not sort results.
 
@@ -329,6 +384,7 @@ README.md         This file
 - Fixed overlapping random streams between threads and batches (start state is now a hash of seed and thread id). After the fix the GPU matches the CPU within statistical error (z-scores -0.96 to -0.42 across the 14 spreads at 1e9 GPU vs 5e8 CPU paths). Uniforms now use 23 bits so a draw can never be exactly 1, and non-finite draws raise an error.
 - Added the optional `paths` query parameter. Default `PATHS` is now 200,000,000 (about 1.8 s warm). The Ryzen 7900 estimate scales with the requested paths. The CPU fallback uses the same default and is not tuned.
 - Added `POST /evaluate`: expected value and odds for caller-supplied put credit verticals, with optional stop loss (multiple of credit), dividend yield, and per-leg IV. Engine in `app/evaluation.py` with CPU and CUDA kernels. Validated against the Black-Scholes closed form (max |z| 0.58 at 2e6 paths) and GPU vs CPU with and without a stop (max |z| 1.34).
+- Added `/ws/evaluate`: batch evaluation over one WebSocket. Five dxLink sessions are kept busy and each symbol is simulated as soon as its chain is ready. Added a process-wide cap of five dxLink sessions. `/option-chain` and `/evaluate` are deprecated but kept.
 - Added `POST /analyze`: return on capital, APR, CAGR, breakeven, risk/reward, EV per day and per-contract dollars for one spread from `/evaluate`. Pure arithmetic, no simulation.
 - `/symbols` now returns every active stock and ETF symbol from Tastytrade, cached for 1 hour. Removed the symbol list, `TASTY_SYMBOLS`, and the quote and IV rank fields.
 - Removed `GET /compute` and `app/simulation.py`. `PATHS`, `MIN_PATHS`, `MAX_PATHS` now live in `app/schemas.py`; GPU detection lives in `app/evaluation.py`.
@@ -340,3 +396,4 @@ README.md         This file
 - Added Windows service scripts in `service/` (NSSM, port 8000 by default). Dev server moved to port 8001 in `run.sh`, which also sets `SYMBOL_SYNC_ENABLED=false` by default.
 - Added a 16:00 scheduled option volume run on NYSE trading days for symbols not yet saved today. `POST /option-volume` skips symbols already saved for today and returns 200 "nothing to do" when none are pending. Added `OPTION_VOLUME_SYNC_ENABLED`, default `false` in `run.sh`. Trading-day logic moved to `app/schedule.py`.
 - Service shutdown is bounded: uvicorn gets `--timeout-graceful-shutdown 10`, NSSM sets `AppStopMethodConsole` to 15000 ms, and `/ws/health` exits on disconnect instead of sleeping. Re-run `install-service.ps1` to apply.
+- `option_volume_daily` now keeps a per-day high-water mark. Every run processes all requested symbols and raises each side's volume only when it is higher than the stored value. `POST /option-volume` no longer skips symbols or returns "nothing to do". Averages exclude today's row. Added `UPDATE` to the grant on `option_volume_daily`.

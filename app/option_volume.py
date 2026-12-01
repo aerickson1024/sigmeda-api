@@ -1,4 +1,4 @@
-"""Background job: sum call and put volume per symbol across 20 to 50 DTE expirations, saved to MySQL once per symbol per day."""
+"""Background job: sum call and put volume per symbol across 20 to 50 DTE expirations, saved to MySQL as each symbol's daily high-water mark."""
 
 import asyncio
 import os
@@ -12,7 +12,7 @@ from urllib.parse import quote
 import httpx
 from pymysql import MySQLError
 
-from app.db import fetch_recorded_symbols, fetch_symbol_rows, save_option_volume
+from app.db import fetch_symbol_rows, log_table_update, save_option_volume
 from app.option_job import eligible_strikes
 from app.schedule import next_run
 from app.tastytrade import (
@@ -154,6 +154,14 @@ async def _process(
             _record_failure(symbol, position, f"database: {exc}")
 
 
+def _run_summary() -> str:
+    summary = f"processed={_state['processed']} skipped={_state['skipped']} failed={_state['failed']}"
+    if _state["errors"]:
+        reasons = "; ".join(f"{e['symbol']}: {e['reason']}" for e in _state["errors"][:5])
+        summary += f" | {reasons}"
+    return summary
+
+
 async def run_option_volume(symbols: list[str]) -> None:
     started = time.monotonic()
     print(f"[option-volume] started: {len(symbols)} symbols", flush=True)
@@ -175,11 +183,13 @@ async def run_option_volume(symbols: list[str]) -> None:
             f"skipped={_state['skipped']} failed={_state['failed']}",
             flush=True,
         )
+        await log_table_update("option_volume_daily", _state["failed"] == 0, _run_summary())
     except Exception as exc:
         _state["status"] = "failed"
         _state["finished_at"] = _now()
         print(f"[option-volume] failed: {exc}", flush=True)
         traceback.print_exc()
+        await log_table_update("option_volume_daily", False, f"failed: {exc}")
     finally:
         release()
 
@@ -188,30 +198,21 @@ def enabled() -> bool:
     return os.environ.get("OPTION_VOLUME_SYNC_ENABLED", "true").strip().lower() != "false"
 
 
-async def pending_symbols(symbols: list[str]) -> tuple[list[str], int]:
-    recorded = await fetch_recorded_symbols(date.today())
-    pending = [s for s in symbols if s not in recorded]
-    return pending, len(symbols) - len(pending)
-
-
 async def run_scheduled_option_volume() -> None:
     try:
         rows = await fetch_symbol_rows()
-        pending, recorded = await pending_symbols([row["symbol"] for row in rows])
     except Exception as exc:
         print(f"[option-volume] scheduled run skipped, database read failed: {exc!r}", flush=True)
         return
-    if not rows:
+    symbols = [row["symbol"] for row in rows]
+    if not symbols:
         print("[option-volume] scheduled run skipped, symbols table is empty", flush=True)
         return
-    if not pending:
-        print(f"[option-volume] scheduled run skipped, all {recorded} symbols already recorded", flush=True)
-        return
-    if not claim(len(pending)):
+    if not claim(len(symbols)):
         print("[option-volume] scheduled run skipped, a run is already active", flush=True)
         return
-    print(f"[option-volume] scheduled run: {len(pending)} pending, {recorded} already recorded", flush=True)
-    await run_option_volume(pending)
+    print(f"[option-volume] scheduled run: {len(symbols)} symbols", flush=True)
+    await run_option_volume(symbols)
 
 
 async def run_option_volume_scheduler() -> None:
