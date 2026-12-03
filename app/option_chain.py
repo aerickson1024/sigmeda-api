@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import math
 from urllib.parse import quote
 
 import httpx
@@ -24,6 +25,7 @@ from app.tastytrade import (
 )
 
 STREAM_TIMEOUT_S = 15.0
+SAMPLE_WINDOW_S = 5.0
 DXLINK_SESSION_LIMIT = 5  # Tastytrade's cap on concurrent DXLink sessions per credentials
 DXLINK_CLIENT_VERSION = "sigmeda-api/1.0"
 STRIKE_ROUNDING = 4
@@ -34,6 +36,29 @@ EVENT_FIELDS = {
 
 logger = logging.getLogger(__name__)
 _dxlink_sessions = asyncio.Semaphore(DXLINK_SESSION_LIMIT)
+
+
+class _TimeAverage:
+    """Time-weighted mean: each value counts for as long as it was the latest update."""
+
+    def __init__(self) -> None:
+        self._value = 0.0
+        self._since = 0.0
+        self._total = 0.0
+        self._span = 0.0
+        self._started = False
+
+    def update(self, t: float, value: float) -> None:
+        if self._started:
+            self._total += self._value * (t - self._since)
+            self._span += t - self._since
+        self._started = True
+        self._value, self._since = value, t
+
+    def mean(self, end: float) -> float:
+        total = self._total + self._value * (end - self._since)
+        span = self._span + (end - self._since)
+        return total / span if span > 0 else self._value
 
 
 class NoEligibleExpiration(Exception):
@@ -123,12 +148,28 @@ def _decode_feed_data(data: list) -> list[tuple[str, dict]]:
     return events
 
 
-async def _stream_quotes(url: str, token: str, symbols: list[str]) -> dict[str, dict]:
-    """Collect Greeks and quotes over dxLink until every symbol has both or the timeout passes."""
+def _record(averages: dict[str, dict[str, _TimeAverage]], event_type: str, event: dict, t: float) -> None:
+    symbol = event.get("eventSymbol")
+    if event_type == "Greeks":
+        values = {"delta": _num(event.get("delta")), "iv": _num(event.get("volatility"))}
+    else:
+        bid, ask = _num(event.get("bidPrice")), _num(event.get("askPrice"))
+        values = {"mid": (bid + ask) / 2 if bid is not None and ask is not None else None}
+    legs = averages.setdefault(symbol, {})
+    for name, value in values.items():
+        if value is not None and not math.isnan(value):
+            legs.setdefault(name, _TimeAverage()).update(t, value)
+
+
+async def _stream_quotes(
+    url: str, token: str, symbols: list[str], sample_seconds: float | None = None
+) -> dict[str, dict]:
+    """Collect Greeks and quotes over dxLink, or time-average them over sample_seconds when given."""
     wanted = set(symbols)
     greeks: dict[str, dict] = {}
     quotes: dict[str, dict] = {}
     seen: dict[str, int] = {}
+    averages: dict[str, dict[str, _TimeAverage]] = {}
     loop = asyncio.get_running_loop()
     deadline = loop.time() + STREAM_TIMEOUT_S
     try:
@@ -168,15 +209,20 @@ async def _stream_quotes(url: str, token: str, symbols: list[str]) -> dict[str, 
                         for symbol in symbols
                         for event_type in ("Greeks", "Quote")
                     ]})
+                    if sample_seconds is not None:
+                        deadline = loop.time() + sample_seconds
                 elif kind == "KEEPALIVE":
                     await _send(ws, {"type": "KEEPALIVE", "channel": 0})
                 elif kind == "ERROR":
                     raise TastytradeError(f"dxLink error: {message.get('error')}")
                 elif kind == "FEED_DATA":
+                    now = loop.time()
                     for event_type, event in _decode_feed_data(message.get("data", [])):
                         target = greeks if event_type == "Greeks" else quotes
                         target[event.get("eventSymbol")] = event
-                    if all(s in greeks and s in quotes for s in wanted):
+                        if sample_seconds is not None and now <= deadline:
+                            _record(averages, event_type, event, now)
+                    if sample_seconds is None and all(s in greeks and s in quotes for s in wanted):
                         break
     except (WebSocketException, OSError) as exc:
         raise TastytradeError(f"dxLink network error: {exc}") from exc
@@ -186,6 +232,12 @@ async def _stream_quotes(url: str, token: str, symbols: list[str]) -> dict[str, 
         raise TastytradeError(f"dxLink returned no market data (messages {seen})")
 
     merged: dict[str, dict] = {}
+    if sample_seconds is not None:
+        for symbol in symbols:
+            legs = averages.get(symbol, {})
+            if all(name in legs for name in ("delta", "iv", "mid")):
+                merged[symbol] = {name: legs[name].mean(deadline) for name in ("delta", "iv", "mid")}
+        return merged
     for symbol in symbols:
         g, q = greeks.get(symbol), quotes.get(symbol)
         if not g or not q:
@@ -209,7 +261,7 @@ async def _realized_vol(http: httpx.AsyncClient, headers: dict[str, str], symbol
     return value / 100  # Tastytrade reports this metric in percent, unlike the IV index.
 
 
-async def fetch_option_chain(req: OptionChainRequest) -> dict:
+async def prepare_option_chain(req: OptionChainRequest) -> dict:
     secret, refresh = _settings()
     symbol = req.symbol
     try:
@@ -244,17 +296,32 @@ async def fetch_option_chain(req: OptionChainRequest) -> dict:
     spot = spot_rows[0]["price"]
     if spot is None or spot <= 0:
         raise TastytradeError("no last price for symbol")
-
-    quotes: dict[str, dict] = {}
-    if legs:
-        async with _dxlink_sessions:
-            quotes = await _stream_quotes(streamer_url, stream_token, list(legs.values()))
-    strikes = select_strikes(legs, quotes, req.min_delta, req.max_delta, req.width)
     return {
         "symbol": symbol,
         "expiration": expiration["expiration-date"],
         "dte": expiration["days-to-expiration"],
         "spot": spot,
         "realized_vol": realized_vol,
+        "legs": legs,
+        "streamer_url": streamer_url,
+        "stream_token": stream_token,
+    }
+
+
+async def stream_option_chain(prepared: dict, req: OptionChainRequest, sample_seconds: float | None = None) -> dict:
+    legs = prepared["legs"]
+    quotes: dict[str, dict] = {}
+    if legs:
+        async with _dxlink_sessions:
+            quotes = await _stream_quotes(
+                prepared["streamer_url"], prepared["stream_token"], list(legs.values()), sample_seconds
+            )
+    strikes = select_strikes(legs, quotes, req.min_delta, req.max_delta, req.width)
+    return {
+        **{key: prepared[key] for key in ("symbol", "expiration", "dte", "spot", "realized_vol")},
         "strikes": strikes,
     }
+
+
+async def fetch_option_chain(req: OptionChainRequest) -> dict:
+    return await stream_option_chain(await prepare_option_chain(req), req)

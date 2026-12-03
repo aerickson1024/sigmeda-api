@@ -5,38 +5,56 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 
 from app.evaluation import evaluate
-from app.option_chain import DXLINK_SESSION_LIMIT, fetch_option_chain
+from app.option_chain import (
+    DXLINK_SESSION_LIMIT,
+    SAMPLE_WINDOW_S,
+    prepare_option_chain,
+    stream_option_chain,
+)
 from app.schemas import EvaluateBatchRequest, EvaluateRequest, OptionChainRequest
 
 Send = Callable[[dict], Awaitable[None]]
 
 
+PREP_WORKERS = 3
+
+
 async def run_evaluate_batch(req: EvaluateBatchRequest, send: Send) -> None:
     pending = deque(req.symbols)
+    prepared: asyncio.Queue[tuple[OptionChainRequest, dict] | None] = asyncio.Queue(maxsize=DXLINK_SESSION_LIMIT)
     ready: asyncio.Queue[tuple[str, dict] | None] = asyncio.Queue()
 
-    async def fetch_worker() -> None:
+    async def prep_worker() -> None:
         while pending:
             symbol = pending.popleft()
             await send({"type": "status", "symbol": symbol, "status": "loading"})
+            request = OptionChainRequest(
+                symbol=symbol,
+                target_dte=req.target_dte,
+                min_delta=req.min_delta,
+                max_delta=req.max_delta,
+                width=req.width,
+                close_dte=req.close_dte,
+            )
             try:
-                chain = await fetch_option_chain(
-                    OptionChainRequest(
-                        symbol=symbol,
-                        target_dte=req.target_dte,
-                        min_delta=req.min_delta,
-                        max_delta=req.max_delta,
-                        width=req.width,
-                        close_dte=req.close_dte,
-                    )
-                )
+                item = await prepare_option_chain(request)
             except Exception as exc:
                 await send({"type": "error", "symbol": symbol, "detail": str(exc)})
                 continue
-            if not chain["strikes"]:
-                await send(_result(symbol, chain, []))
+            await prepared.put((request, item))
+
+    async def stream_worker() -> None:
+        while (item := await prepared.get()) is not None:
+            request, prep = item
+            try:
+                chain = await stream_option_chain(prep, request, SAMPLE_WINDOW_S)
+            except Exception as exc:
+                await send({"type": "error", "symbol": request.symbol, "detail": str(exc)})
                 continue
-            await ready.put((symbol, chain))
+            if not chain["strikes"]:
+                await send(_result(request.symbol, chain, []))
+                continue
+            await ready.put((request.symbol, chain))
 
     async def simulate_worker() -> None:
         while (item := await ready.get()) is not None:
@@ -50,14 +68,19 @@ async def run_evaluate_batch(req: EvaluateBatchRequest, send: Send) -> None:
                 continue
             await send(_result(symbol, chain, result["spreads"]))
 
-    workers = [asyncio.create_task(fetch_worker()) for _ in range(DXLINK_SESSION_LIMIT)]
+    preppers = [asyncio.create_task(prep_worker()) for _ in range(PREP_WORKERS)]
+    streamers = [asyncio.create_task(stream_worker()) for _ in range(DXLINK_SESSION_LIMIT)]
     simulator = asyncio.create_task(simulate_worker())
+    tasks = (*preppers, *streamers, simulator)
     try:
-        await asyncio.gather(*workers)
+        await asyncio.gather(*preppers)
+        for _ in streamers:
+            await prepared.put(None)
+        await asyncio.gather(*streamers)
         await ready.put(None)
         await simulator
     finally:
-        for task in (*workers, simulator):
+        for task in tasks:
             task.cancel()
     await send({"type": "complete"})
 

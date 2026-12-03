@@ -275,7 +275,7 @@ The `symbols` table holds the list that `GET /symbols` returns. A background tas
 {"symbols": ["SPY", "AAPL"], "target_dte": 45, "min_delta": 0.20, "max_delta": 0.35, "width": 10, "close_dte": 21, "risk_free_rate": 0.05, "drift": 0.08, "profit_target": 0.5, "stop_loss": null, "paths": 200000000}
 ```
 
-- Five fetch workers take symbols from a queue. Each fetches a chain over dxLink and hands it to a single simulation worker, so a symbol is simulated as soon as its chain is ready. A worker that finishes a symbol takes the next one from the queue.
+- Three prep workers fetch the REST data for each symbol (chain, realized volatility, quote token, spot). Five stream workers, one per dxLink session, take prepared symbols and stream their legs for 5 seconds from when subscriptions are sent. The simulation uses the time-weighted average of those updates for delta, IV and mid. A freed session starts the next symbol straight away, and one simulation worker runs each symbol as soon as its data is ready.
 - Server messages: `{"type": "status", "symbol", "status": "loading" | "simulating"}`, then `{"type": "result", "symbol", "expiration", "dte", "spreads"}` or `{"type": "error", "symbol", "detail"}`. A symbol with no strikes in range gets a `result` with an empty `spreads` list and is not simulated. A final `{"type": "complete"}` ends the batch.
 - A bad request gets `{"type": "error", "detail"}` and the socket closes. A failing symbol does not stop the others.
 - If the client disconnects, pending work is cancelled. A simulation already running in a thread finishes, but its result is discarded.
@@ -401,3 +401,4 @@ README.md         This file
 - Service shutdown is bounded: uvicorn gets `--timeout-graceful-shutdown 10`, NSSM sets `AppStopMethodConsole` to 15000 ms, and `/ws/health` exits on disconnect instead of sleeping. Re-run `install-service.ps1` to apply.
 - `option_volume_daily` now keeps a per-day high-water mark. Every run processes all requested symbols and raises each side's volume only when it is higher than the stored value. `POST /option-volume` no longer skips symbols or returns "nothing to do". Averages exclude today's row. Added `UPDATE` to the grant on `option_volume_daily`.
 - Added `GET /table-update-log?date=YYYY-MM-DD`: returns that day's `table_update_log` entries, oldest first.
+- `/ws/evaluate` now averages each symbol's dxLink Greeks and quotes over 5 seconds, time-weighted, instead of using the first data received. REST prep runs ahead so all five sessions stream at once. `POST /option-chain` keeps its first-data behavior.
