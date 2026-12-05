@@ -276,9 +276,26 @@ The `symbols` table holds the list that `GET /symbols` returns. A background tas
 ```
 
 - Three prep workers fetch the REST data for each symbol (chain, realized volatility, quote token, spot). Five stream workers, one per dxLink session, take prepared symbols and stream their legs for 5 seconds from when subscriptions are sent. The simulation uses the time-weighted average of those updates for delta, IV and mid. A freed session starts the next symbol straight away, and one simulation worker runs each symbol as soon as its data is ready.
-- Server messages: `{"type": "status", "symbol", "status": "loading" | "simulating"}`, then `{"type": "result", "symbol", "expiration", "dte", "spreads"}` or `{"type": "error", "symbol", "detail"}`. A symbol with no strikes in range gets a `result` with an empty `spreads` list and is not simulated. A final `{"type": "complete"}` ends the batch.
+- Server messages: `{"type": "status", "symbol", "status": "loading" | "simulating"}`, then `{"type": "result", "symbol", "expiration", "dte", "realized_vol", "legs", "spreads"}` or `{"type": "error", "symbol", "detail"}`. `legs` is a list of `{"strike", "streamer_symbol"}` for the chain's strikes. A symbol with no strikes in range gets a `result` with an empty `spreads` list and is not simulated. A final `{"type": "complete"}` ends the batch.
 - A bad request gets `{"type": "error", "detail"}` and the socket closes. A failing symbol does not stop the others.
 - If the client disconnects, pending work is cancelled. A simulation already running in a thread finishes, but its result is discarded.
+
+## Live evaluation (WebSocket)
+
+`/ws/evaluate/live` runs after a `/ws/evaluate` batch finishes. It opens dxLink subscriptions for each symbol's `legs` and underlying, averages the streamed Greeks and quotes over 10-second windows, and simulates each symbol on its latest window. It repeats until the client sends a stop message.
+
+The first message is a JSON request built from the batch `result` messages. Each symbol needs `realized_vol` and `legs` from its result:
+
+```json
+{"symbols": [{"symbol": "SPY", "expiration": "2026-12-18", "dte": 45, "realized_vol": 0.2, "legs": [{"strike": 500.0, "streamer_symbol": ".SPY261218P500"}]}], "width": 10, "close_dte": 21, "risk_free_rate": 0.05, "drift": 0.08, "profit_target": 0.5, "stop_loss": null, "paths": 200000000}
+```
+
+- Server messages: `{"type": "live_started"}`, then `{"type": "subscriptions", "active", "sessions"}` whenever the subscription count changes, `{"type": "result", ..., "live": true}` for each simulated symbol, and `{"type": "error", "symbol", "detail"}` for a failing symbol.
+- `active` is the number of subscriptions the server has sent, not a confirmation from Tastytrade. `sessions` has one entry per dxLink session.
+- Send `{"type": "stop"}` to cancel. The server sends `subscriptions` with zeros, then `stopped`, then closes the socket.
+- A bad request gets `{"type": "error", "detail"}` and the socket closes. Only one live run can be active at a time; a second one gets an error.
+- Live runs share the five-session limit with `/option-chain` and `/ws/evaluate`. While a live run is active, those endpoints wait for a free session.
+- Symbols are split across the five sessions. With many symbols, simulation time can exceed 10 seconds, so results arrive less often than each window.
 
 ## Evaluating a put credit vertical
 
@@ -402,3 +419,4 @@ README.md         This file
 - `option_volume_daily` now keeps a per-day high-water mark. Every run processes all requested symbols and raises each side's volume only when it is higher than the stored value. `POST /option-volume` no longer skips symbols or returns "nothing to do". Averages exclude today's row. Added `UPDATE` to the grant on `option_volume_daily`.
 - Added `GET /table-update-log?date=YYYY-MM-DD`: returns that day's `table_update_log` entries, oldest first.
 - `/ws/evaluate` now averages each symbol's dxLink Greeks and quotes over 5 seconds, time-weighted, instead of using the first data received. REST prep runs ahead so all five sessions stream at once. `POST /option-chain` keeps its first-data behavior.
+- Added `/ws/evaluate/live`: streams 10-second averaged option data per symbol and re-simulates until the client sends `stop`. It reports the active dxLink subscription count. Batch `result` messages now include `realized_vol` and `legs`.

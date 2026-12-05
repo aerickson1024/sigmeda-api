@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager, suppress
 from datetime import date
 
@@ -16,7 +17,10 @@ from app.db import (
 from app.db import _settings as _db_settings
 from app.evaluate_batch import run_evaluate_batch
 from app.evaluation import evaluate
-from app.option_chain import NoEligibleExpiration, fetch_option_chain
+from app.live_evaluate import claim as claim_live
+from app.live_evaluate import release as release_live
+from app.live_evaluate import run_live_evaluate
+from app.option_chain import DXLINK_SESSION_LIMIT, NoEligibleExpiration, fetch_option_chain
 from app.option_job import claim, run_option_job
 from app.option_volume import claim as claim_volume
 from app.option_volume import run_option_volume, run_option_volume_scheduler
@@ -24,6 +28,7 @@ from app.schemas import (
     AnalyzeRequest,
     EvaluateBatchRequest,
     EvaluateRequest,
+    LiveEvaluateRequest,
     MarketDataRequest,
     OptionChainRequest,
     OptionJobRequest,
@@ -181,6 +186,56 @@ async def evaluate_batch_ws(ws: WebSocket) -> None:
         batch.cancel()
         watcher.cancel()
         await asyncio.gather(batch, watcher, return_exceptions=True)
+        with suppress(RuntimeError, WebSocketDisconnect):
+            await ws.close()
+
+
+async def _next_control(ws: WebSocket) -> dict | None:
+    while True:
+        message = await ws.receive()
+        if message["type"] == "websocket.disconnect":
+            return None
+        if message.get("text") is None:
+            continue
+        try:
+            payload = json.loads(message["text"])
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get("type") == "stop":
+            return payload
+
+
+@app.websocket("/ws/evaluate/live")
+async def evaluate_live_ws(ws: WebSocket) -> None:
+    await ws.accept()
+    try:
+        req = LiveEvaluateRequest.model_validate(await ws.receive_json())
+        _settings()
+    except (ValueError, TastytradeNotConfigured) as exc:
+        await ws.send_json({"type": "error", "detail": str(exc)})
+        await ws.close()
+        return
+    if not claim_live():
+        await ws.send_json({"type": "error", "detail": "a live run is already active"})
+        await ws.close()
+        return
+    run = asyncio.create_task(run_live_evaluate(req, ws.send_json))
+    control = asyncio.create_task(_next_control(ws))
+    try:
+        await asyncio.wait({run, control}, return_when=asyncio.FIRST_COMPLETED)
+        stopped = control.done() and control.exception() is None and control.result() is not None
+        if stopped:
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+            with suppress(RuntimeError, WebSocketDisconnect):
+                await ws.send_json({"type": "subscriptions", "active": 0,
+                                    "sessions": [0] * DXLINK_SESSION_LIMIT})
+                await ws.send_json({"type": "stopped"})
+    finally:
+        run.cancel()
+        control.cancel()
+        await asyncio.gather(run, control, return_exceptions=True)
+        release_live()
         with suppress(RuntimeError, WebSocketDisconnect):
             await ws.close()
 

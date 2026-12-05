@@ -40,8 +40,12 @@ class Recorder:
         self.messages.append(message)
 
 
-def stub_fetch(monkeypatch, fetch) -> None:
-    monkeypatch.setattr(evaluate_batch, "fetch_option_chain", fetch)
+def stub_chain(monkeypatch, stream) -> None:
+    async def prepare(req):
+        return {"legs": {95.0: f"{req.symbol}-95"}}
+
+    monkeypatch.setattr(evaluate_batch, "prepare_option_chain", prepare)
+    monkeypatch.setattr(evaluate_batch, "stream_option_chain", stream)
 
 
 def stub_evaluate(monkeypatch, calls: list[str]) -> None:
@@ -55,7 +59,7 @@ def stub_evaluate(monkeypatch, calls: list[str]) -> None:
 def test_never_more_than_five_chain_fetches_in_flight(monkeypatch):
     state = {"in_flight": 0, "peak": 0}
 
-    async def fetch(req):
+    async def stream(prep, req, sample_seconds):
         state["in_flight"] += 1
         state["peak"] = max(state["peak"], state["in_flight"])
         try:
@@ -64,7 +68,7 @@ def test_never_more_than_five_chain_fetches_in_flight(monkeypatch):
         finally:
             state["in_flight"] -= 1
 
-    stub_fetch(monkeypatch, fetch)
+    stub_chain(monkeypatch, stream)
     stub_evaluate(monkeypatch, [])
     recorder = Recorder()
     symbols = [f"S{i:02d}" for i in range(12)]
@@ -78,12 +82,12 @@ def test_never_more_than_five_chain_fetches_in_flight(monkeypatch):
 
 
 def test_failing_symbol_does_not_stop_the_others(monkeypatch):
-    async def fetch(req):
+    async def stream(prep, req, sample_seconds):
         if req.symbol == "BBB":
             raise TastytradeError("boom")
         return chain(req.symbol)
 
-    stub_fetch(monkeypatch, fetch)
+    stub_chain(monkeypatch, stream)
     stub_evaluate(monkeypatch, [])
     recorder = Recorder()
 
@@ -97,11 +101,11 @@ def test_failing_symbol_does_not_stop_the_others(monkeypatch):
 
 
 def test_empty_chain_skips_simulation(monkeypatch):
-    async def fetch(req):
+    async def stream(prep, req, sample_seconds):
         return chain(req.symbol, strikes=[])
 
     calls: list[str] = []
-    stub_fetch(monkeypatch, fetch)
+    stub_chain(monkeypatch, stream)
     stub_evaluate(monkeypatch, calls)
     recorder = Recorder()
 
@@ -115,7 +119,7 @@ def test_empty_chain_skips_simulation(monkeypatch):
 def test_cancel_stops_pending_work_and_releases_sessions(monkeypatch):
     state = {"in_flight": 0}
 
-    async def fetch(req):
+    async def stream(prep, req, sample_seconds):
         state["in_flight"] += 1
         try:
             await asyncio.sleep(10)
@@ -123,7 +127,7 @@ def test_cancel_stops_pending_work_and_releases_sessions(monkeypatch):
         finally:
             state["in_flight"] -= 1
 
-    stub_fetch(monkeypatch, fetch)
+    stub_chain(monkeypatch, stream)
     stub_evaluate(monkeypatch, [])
     recorder = Recorder()
 

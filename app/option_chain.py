@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+from collections.abc import Callable
 from urllib.parse import quote
 
 import httpx
@@ -26,6 +27,9 @@ from app.tastytrade import (
 
 STREAM_TIMEOUT_S = 15.0
 SAMPLE_WINDOW_S = 5.0
+LIVE_WINDOW_S = 10.0
+LIVE_RECONNECT_MIN_S = 1.0
+LIVE_RECONNECT_MAX_S = 30.0
 DXLINK_SESSION_LIMIT = 5  # Tastytrade's cap on concurrent DXLink sessions per credentials
 DXLINK_CLIENT_VERSION = "sigmeda-api/1.0"
 STRIKE_ROUNDING = 4
@@ -59,6 +63,11 @@ class _TimeAverage:
         total = self._total + self._value * (end - self._since)
         span = self._span + (end - self._since)
         return total / span if span > 0 else self._value
+
+    def restart(self, t: float) -> "_TimeAverage":
+        fresh = _TimeAverage()
+        fresh.update(t, self._value)
+        return fresh
 
 
 class NoEligibleExpiration(Exception):
@@ -325,3 +334,129 @@ async def stream_option_chain(prepared: dict, req: OptionChainRequest, sample_se
 
 async def fetch_option_chain(req: OptionChainRequest) -> dict:
     return await stream_option_chain(await prepare_option_chain(req), req)
+
+
+async def fetch_streamer_credentials() -> tuple[str, str]:
+    secret, refresh = _settings()
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT_S) as http:
+            token = await _tokens.get(http, secret, refresh)
+            headers = {"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}
+            resp = await _get_with_retry(http, f"{BASE_URL}/api-quote-tokens", {}, headers)
+    except httpx.HTTPError as exc:
+        raise TastytradeError(f"network error: {exc}") from exc
+    if resp.status_code != 200:
+        raise TastytradeError(f"quote token request failed with HTTP {resp.status_code}")
+    data = resp.json()["data"]
+    return data["dxlink-url"], data["token"]
+
+
+class _LiveWindow:
+    """Fixed-length time-weighted windows; each value carries into the next window."""
+
+    def __init__(self, start: float, length: float) -> None:
+        self.length = length
+        self.end = start + length
+        self.averages: dict[str, dict[str, _TimeAverage]] = {}
+
+    def close_due(self, now: float) -> list[dict[str, dict[str, float]]]:
+        closed = []
+        while now >= self.end:
+            end = self.end
+            closed.append({
+                symbol: {name: avg.mean(end) for name, avg in legs.items()}
+                for symbol, legs in self.averages.items()
+            })
+            self.averages = {
+                symbol: {name: avg.restart(end) for name, avg in legs.items()}
+                for symbol, legs in self.averages.items()
+            }
+            self.end += self.length
+        return closed
+
+
+async def _run_live_session(
+    url: str,
+    token: str,
+    entries: list[dict],
+    on_window: Callable[[dict], None],
+    on_subscriptions: Callable[[int], None],
+) -> None:
+    loop = asyncio.get_running_loop()
+    window: _LiveWindow | None = None
+    try:
+        async with websockets.connect(url) as ws:
+            await _send(ws, {"type": "SETUP", "channel": 0, "keepaliveTimeout": 60,
+                             "acceptKeepaliveTimeout": 60, "version": DXLINK_CLIENT_VERSION})
+            auth_sent = False
+            channel_requested = False
+            while True:
+                now = loop.time()
+                if window is not None:
+                    for snapshot in window.close_due(now):
+                        on_window(snapshot)
+                timeout = None if window is None else window.end - now
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout)
+                except TimeoutError:
+                    continue
+                now = loop.time()
+                if window is not None:
+                    for snapshot in window.close_due(now):
+                        on_window(snapshot)
+                message = json.loads(raw)
+                kind = message.get("type")
+                if kind == "AUTH_STATE":
+                    state = message.get("state")
+                    if state == "UNAUTHORIZED" and not auth_sent:
+                        await _send(ws, {"type": "AUTH", "channel": 0, "token": token})
+                        auth_sent = True
+                    elif state == "AUTHORIZED":
+                        if not channel_requested:
+                            await _send(ws, {"type": "CHANNEL_REQUEST", "channel": 1, "service": "FEED",
+                                             "parameters": {"contract": "AUTO"}})
+                            channel_requested = True
+                    else:
+                        raise TastytradeError("dxLink authorization failed")
+                elif kind == "CHANNEL_OPENED" and message.get("channel") == 1:
+                    await _send(ws, {"type": "FEED_SETUP", "channel": 1, "acceptAggregationPeriod": 0.5,
+                                     "acceptDataFormat": "FULL",
+                                     "acceptEventFields": {"Greeks": ["eventSymbol", "delta", "volatility"],
+                                                           "Quote": ["eventSymbol", "bidPrice", "askPrice"]}})
+                    await _send(ws, {"type": "FEED_SUBSCRIPTION", "channel": 1, "add": entries})
+                    on_subscriptions(len(entries))
+                    window = _LiveWindow(loop.time(), LIVE_WINDOW_S)
+                elif kind == "KEEPALIVE":
+                    await _send(ws, {"type": "KEEPALIVE", "channel": 0})
+                elif kind == "ERROR":
+                    raise TastytradeError(f"dxLink error: {message.get('error')}")
+                elif kind == "FEED_DATA" and window is not None:
+                    for event_type, event in _decode_feed_data(message.get("data", [])):
+                        _record(window.averages, event_type, event, now)
+    except (WebSocketException, OSError) as exc:
+        raise TastytradeError(f"dxLink network error: {exc}") from exc
+
+
+async def stream_live_group(
+    entries: list[dict],
+    on_window: Callable[[dict], None],
+    on_subscriptions: Callable[[int], None],
+    start_delay_s: float,
+) -> None:
+    """Hold one dxLink session and emit a window snapshot per cycle until cancelled."""
+    loop = asyncio.get_running_loop()
+    await asyncio.sleep(start_delay_s)
+    delay = LIVE_RECONNECT_MIN_S
+    while True:
+        started = loop.time()
+        try:
+            async with _dxlink_sessions:
+                url, token = await fetch_streamer_credentials()
+                await _run_live_session(url, token, entries, on_window, on_subscriptions)
+        except TastytradeError as exc:
+            logger.warning("live dxLink session dropped: %s", exc)
+        on_subscriptions(0)
+        if loop.time() - started > LIVE_RECONNECT_MAX_S:
+            delay = LIVE_RECONNECT_MIN_S
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, LIVE_RECONNECT_MAX_S)

@@ -11,7 +11,7 @@ from app.option_chain import (
     prepare_option_chain,
     stream_option_chain,
 )
-from app.schemas import EvaluateBatchRequest, EvaluateRequest, OptionChainRequest
+from app.schemas import EvaluateBatchRequest, EvaluateRequest, LiveEvaluateRequest, OptionChainRequest
 
 Send = Callable[[dict], Awaitable[None]]
 
@@ -51,6 +51,7 @@ async def run_evaluate_batch(req: EvaluateBatchRequest, send: Send) -> None:
             except Exception as exc:
                 await send({"type": "error", "symbol": request.symbol, "detail": str(exc)})
                 continue
+            chain["legs"] = _legs(prep, chain)
             if not chain["strikes"]:
                 await send(_result(request.symbol, chain, []))
                 continue
@@ -82,7 +83,15 @@ async def run_evaluate_batch(req: EvaluateBatchRequest, send: Send) -> None:
     finally:
         for task in tasks:
             task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     await send({"type": "complete"})
+
+
+def _legs(prep: dict, chain: dict) -> list[dict]:
+    return [
+        {"strike": s["strike"], "streamer_symbol": prep["legs"][s["strike"]]}
+        for s in chain["strikes"]
+    ]
 
 
 def _result(symbol: str, chain: dict, spreads: list) -> dict:
@@ -91,11 +100,13 @@ def _result(symbol: str, chain: dict, spreads: list) -> dict:
         "symbol": symbol,
         "expiration": chain["expiration"],
         "dte": chain["dte"],
+        "realized_vol": chain["realized_vol"],
+        "legs": chain.get("legs", []),
         "spreads": spreads,
     }
 
 
-def _evaluate_request(req: EvaluateBatchRequest, symbol: str, chain: dict) -> EvaluateRequest:
+def _evaluate_request(req: EvaluateBatchRequest | LiveEvaluateRequest, symbol: str, chain: dict) -> EvaluateRequest:
     return EvaluateRequest(
         symbol=symbol,
         option_type="put_credit_vertical",

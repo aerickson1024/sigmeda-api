@@ -6,6 +6,8 @@ PATHS = 200_000_000
 MIN_PATHS = 1_000
 MAX_PATHS = 2_000_000_000
 MAX_SYMBOLS = 10_000
+MAX_LEGS_PER_SYMBOL = 200
+MAX_STREAMER_SYMBOL_LENGTH = 64
 
 
 class StrikeQuote(BaseModel):
@@ -115,4 +117,49 @@ class EvaluateBatchRequest(MarketDataRequest):
             raise ValueError("min_delta must be below max_delta")
         if self.close_dte >= self.target_dte:
             raise ValueError("close_dte must be below target_dte")
+        return self
+
+
+class LiveLeg(BaseModel):
+    strike: float = Field(gt=0)
+    streamer_symbol: str = Field(min_length=1, max_length=MAX_STREAMER_SYMBOL_LENGTH)
+
+
+class LiveSymbol(BaseModel):
+    symbol: str = Field(min_length=1, max_length=32)
+    expiration: str = Field(min_length=1, max_length=16)
+    dte: int = Field(ge=1, le=365)
+    realized_vol: float = Field(gt=0, le=5.0)
+    legs: list[LiveLeg] = Field(min_length=1, max_length=MAX_LEGS_PER_SYMBOL)
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def normalize_symbol(cls, value):
+        return value.strip().upper() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def check_legs(self):
+        strikes = [leg.strike for leg in self.legs]
+        if len(set(strikes)) != len(strikes):
+            raise ValueError("leg strikes must be unique")
+        return self
+
+
+class LiveEvaluateRequest(BaseModel):
+    symbols: list[LiveSymbol] = Field(min_length=1, max_length=MAX_SYMBOLS)
+    width: float = Field(gt=0)
+    close_dte: int = Field(ge=0)
+    risk_free_rate: float = Field(ge=-0.1, le=1)
+    drift: float = Field(ge=-1, le=5)
+    profit_target: float = Field(gt=0, le=1)
+    stop_loss: Optional[float] = Field(default=None, gt=0)
+    paths: int = Field(default=PATHS, ge=MIN_PATHS, le=MAX_PATHS)
+
+    @model_validator(mode="after")
+    def check_symbols(self):
+        names = [s.symbol for s in self.symbols]
+        if len(set(names)) != len(names):
+            raise ValueError("symbols must be unique")
+        if any(self.close_dte >= s.dte for s in self.symbols):
+            raise ValueError("close_dte must be below every symbol's dte")
         return self
