@@ -233,6 +233,43 @@ GRANT SELECT, INSERT ON sigmeda.table_update_log TO 'wonton'@'localhost';
 
 Get one day's entries with `GET /table-update-log?date=2026-12-01`. A missing or invalid `date` returns 422.
 
+Create the retention event once, as a MySQL admin. It runs daily at 01:00 server time, deletes `option_volume_daily` rows with `trade_date` before today minus 30 days, and writes one `table_update_log` row with the result. A failure writes a row with `success = FALSE`. The event runs with the creator's privileges, so the creator needs the `EVENT` privilege on `sigmeda`.
+
+```sql
+USE sigmeda;
+
+DELIMITER $$
+
+CREATE EVENT purge_option_volume_daily
+ON SCHEDULE EVERY 1 DAY
+STARTS (TIMESTAMP(CURRENT_DATE) + INTERVAL 1 DAY + INTERVAL 1 HOUR)
+COMMENT 'Delete option_volume_daily rows older than 30 days and log the result'
+DO
+BEGIN
+  DECLARE cutoff DATE DEFAULT CURRENT_DATE - INTERVAL 30 DAY;
+  DECLARE deleted BIGINT DEFAULT 0;
+
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION
+  BEGIN
+    GET DIAGNOSTICS CONDITION 1 @purge_err = MESSAGE_TEXT;
+    INSERT INTO table_update_log (logged_at, table_name, success, message)
+    VALUES (NOW(), 'option_volume_daily', FALSE,
+            LEFT(CONCAT('retention purge failed: ', @purge_err), 1024));
+  END;
+
+  DELETE FROM option_volume_daily WHERE trade_date < cutoff;
+  SET deleted = ROW_COUNT();
+
+  INSERT INTO table_update_log (logged_at, table_name, success, message)
+  VALUES (NOW(), 'option_volume_daily', TRUE,
+          CONCAT('retention purge: deleted ', deleted, ' rows older than ', cutoff));
+END$$
+
+DELIMITER ;
+```
+
+Check the event with `SELECT @@event_scheduler;` (must be `ON`) and `SHOW EVENTS FROM sigmeda;`. Because averages in `GET /option-volume` read every row before today, the purge makes them a rolling 30-day average.
+
 Add these to `.env` (git-ignored):
 
 ```
@@ -420,3 +457,4 @@ README.md         This file
 - Added `GET /table-update-log?date=YYYY-MM-DD`: returns that day's `table_update_log` entries, oldest first.
 - `/ws/evaluate` now averages each symbol's dxLink Greeks and quotes over 5 seconds, time-weighted, instead of using the first data received. REST prep runs ahead so all five sessions stream at once. `POST /option-chain` keeps its first-data behavior.
 - Added `/ws/evaluate/live`: streams 10-second averaged option data per symbol and re-simulates until the client sends `stop`. It reports the active dxLink subscription count. Batch `result` messages now include `realized_vol` and `legs`.
+- Added the `purge_option_volume_daily` MySQL event: daily at 01:00, deletes `option_volume_daily` rows older than 30 days and logs each run to `table_update_log`.
