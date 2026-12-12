@@ -11,6 +11,7 @@ from app.db import (
     DatabaseNotConfigured,
     close_pool,
     fetch_average_volumes,
+    fetch_short_names,
     fetch_symbol_rows,
     fetch_table_update_log,
 )
@@ -20,6 +21,7 @@ from app.evaluation import evaluate
 from app.live_evaluate import claim as claim_live
 from app.live_evaluate import release as release_live
 from app.live_evaluate import run_live_evaluate
+from app.mock_positions import generate_positions
 from app.option_chain import DXLINK_SESSION_LIMIT, NoEligibleExpiration, fetch_option_chain
 from app.option_job import claim, run_option_job
 from app.option_volume import claim as claim_volume
@@ -39,6 +41,7 @@ from app.tastytrade import (
     TastytradeNotConfigured,
     _settings,
     fetch_market_data,
+    fetch_positions,
 )
 
 
@@ -89,6 +92,25 @@ async def symbols() -> dict:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except MySQLError as exc:
         raise HTTPException(status_code=503, detail=f"database unavailable: {exc}") from exc
+
+
+@app.get("/positions")
+async def positions() -> dict:
+    try:
+        holdings = await fetch_positions()
+        names = await fetch_short_names([holding["symbol"] for holding in holdings])
+    except (TastytradeNotConfigured, DatabaseNotConfigured) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except TastytradeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except MySQLError as exc:
+        raise HTTPException(status_code=503, detail=f"database unavailable: {exc}") from exc
+    return {"items": [{**h, "short_name": names.get(h["symbol"])} for h in holdings]}
+
+
+@app.get("/positions/mock")
+def positions_mock() -> dict:
+    return {"items": generate_positions()}
 
 
 @app.post("/market-data")

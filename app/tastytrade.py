@@ -230,3 +230,53 @@ async def fetch_market_data(symbols: list[str]) -> list[dict]:
         except httpx.HTTPError as exc:
             raise TastytradeError(f"network error: {exc}") from exc
     return [results[symbol] for symbol in symbols]
+
+
+_INSTRUMENT_TYPES = {
+    "Equity": "stock",
+    "Equity Option": "option",
+    "Future": "future",
+    "Future Option": "future option",
+    "Cryptocurrency": "crypto",
+}
+
+
+def group_positions(items: list[dict]) -> list[dict]:
+    grouped: dict[str, set[str]] = {}
+    for item in items:
+        if _num(item.get("quantity")) == 0:
+            continue
+        underlying = item.get("underlying-symbol") or item["symbol"]
+        instrument = item.get("instrument-type", "")
+        kind = _INSTRUMENT_TYPES.get(instrument, instrument.lower())
+        grouped.setdefault(underlying, set()).add(kind)
+    return [{"symbol": symbol, "types": sorted(types)} for symbol, types in sorted(grouped.items())]
+
+
+async def _fetch_account_numbers(http: httpx.AsyncClient, headers: dict[str, str]) -> list[str]:
+    resp = await _get_with_retry(http, f"{BASE_URL}/customers/me/accounts", {}, headers)
+    return [item["account"]["account-number"] for item in _items(resp, "accounts")]
+
+
+async def _fetch_account_positions(
+    http: httpx.AsyncClient, headers: dict[str, str], account_number: str
+) -> list[dict]:
+    resp = await _get_with_retry(
+        http, f"{BASE_URL}/accounts/{account_number}/positions", {}, headers
+    )
+    return _items(resp, "positions")
+
+
+async def fetch_positions() -> list[dict]:
+    secret, refresh = _settings()
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT_S) as http:
+            token = await _tokens.get(http, secret, refresh)
+            headers = {"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}
+            accounts = await _fetch_account_numbers(http, headers)
+            batches = await asyncio.gather(
+                *(_fetch_account_positions(http, headers, account) for account in accounts)
+            )
+    except httpx.HTTPError as exc:
+        raise TastytradeError(f"network error: {exc}") from exc
+    return group_positions([item for batch in batches for item in batch])

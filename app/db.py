@@ -116,6 +116,20 @@ async def fetch_symbol_rows() -> list[dict]:
         return await cur.fetchall()
 
 
+async def fetch_short_names(symbols: list[str]) -> dict[str, str | None]:
+    if not symbols:
+        return {}
+    placeholders = ",".join(["%s"] * len(symbols))
+    pool = await _get_pool()
+    async with pool.acquire() as conn, conn.cursor(aiomysql.DictCursor) as cur:
+        await cur.execute(
+            f"SELECT symbol, short_description FROM symbols WHERE symbol IN ({placeholders})",
+            symbols,
+        )
+        rows = await cur.fetchall()
+    return {row["symbol"]: row["short_description"] for row in rows}
+
+
 async def sync_symbols(items: list[dict], today: date) -> dict[str, int]:
     """Upsert every item stamped with today, then delete rows not stamped today, in one transaction."""
     by_symbol = {

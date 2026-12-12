@@ -4,6 +4,7 @@ httpx
 websockets
 python-dotenv
 aiomysql
+cryptography
 holidays
 numpy
 numba
